@@ -5,6 +5,7 @@ from threads_api.web.client import (
     ThreadsWebResult,
     media_id_from_post_url,
     parse_post_page,
+    post_code_from_url,
     raise_for_response,
 )
 from threads_api.web.errors import (
@@ -25,5 +26,6 @@ __all__ = [
     "ThreadsWebSessionRejected",
     "media_id_from_post_url",
     "parse_post_page",
+    "post_code_from_url",
     "raise_for_response",
 ]
