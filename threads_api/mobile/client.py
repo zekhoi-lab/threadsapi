@@ -1,4 +1,5 @@
 import asyncio
+import binascii
 import json
 import logging
 import random
@@ -31,6 +32,7 @@ from threads_api.mobile.errors import (
     ThreadsMobileSessionRejected,
 )
 from threads_api.web.client import THREADS_WEB_BASE_URL, media_id_from_post_url
+from threads_api.web.errors import ThreadsWebActionFailed
 
 logger = logging.getLogger("threads_api.mobile")
 
@@ -49,7 +51,8 @@ VIEW_PAUSE_SECONDS = (4.0, 9.0)
 REPLY_THINK_PAUSE_SECONDS = (6.0, 12.0)
 TYPING_SECONDS_PER_CHARACTER = (0.12, 0.25)
 TYPING_PAUSE_LIMIT_SECONDS = 40.0
-ACCOUNT_BLOCK_ERRORS = (ChallengeRequired, FeedbackRequired, AccountSuspended, SentryBlock, TwoFactorRequired)
+ACCOUNT_BLOCK_ERRORS = (ChallengeRequired, FeedbackRequired, AccountSuspended, SentryBlock)
+LOGIN_CREDENTIAL_ERRORS = (BadPassword, BadCredentials, TwoFactorRequired)
 SESSION_ERRORS = (LoginRequired, ClientLoginRequired)
 THROTTLE_ERRORS = (PleaseWaitFewMinutes, RateLimitError, ClientThrottledError)
 
@@ -61,6 +64,32 @@ class ThreadsMobileResult:
 
 
 class ThreadsInstagrapiClient(Client):
+    with_challenge_flow = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.disable_automatic_retries()
+
+    def set_settings(self, settings, *args, **kwargs):
+        result = super().set_settings(settings, *args, **kwargs)
+        self.disable_automatic_retries()
+        return result
+
+    def disable_automatic_retries(self) -> None:
+        self.with_challenge_flow = False
+        self.session_retry_total = 0
+        self._configure_private_session_retry()
+
+    def private_request(self, endpoint, *args, **kwargs):
+        self.sends_in_request = 0
+        return super().private_request(endpoint, *args, **kwargs)
+
+    def _send_private_request(self, endpoint, data=None, *args, **kwargs):
+        self.sends_in_request = getattr(self, "sends_in_request", 0) + 1
+        if self.sends_in_request > 1 and data is not None:
+            raise ClientError(f"blocked automatic resend of POST {endpoint}")
+        return super()._send_private_request(endpoint, data, *args, **kwargs)
+
     def login_flow(self) -> bool:
         try:
             self.private_request("feed/text_post_app_timeline/", data=dict(TIMELINE_DATA))
@@ -91,6 +120,7 @@ class ThreadsMobileClient:
         self.client = client_factory()
         self.app = dict(app or THREADS_APP)
         self.sleep = sleep
+        self.lock = asyncio.Lock()
 
     def apply_identity(self, proxy: str, device: Optional[dict] = None) -> None:
         if proxy:
@@ -107,11 +137,15 @@ class ThreadsMobileClient:
 
     async def login(self, username: str, password: str, two_factor_key: str, proxy: str, device: Optional[dict] = None) -> dict:
         self.apply_identity(proxy, device)
-        code = self.client.totp_generate_code(two_factor_key.replace(" ", "")) if two_factor_key else ""
         try:
-            await asyncio.to_thread(self.client.login, username, password, verification_code=code)
-        except (BadPassword, BadCredentials) as error:
-            raise ThreadsMobileLoginFailed("Threads rejected the credentials") from error
+            code = self.client.totp_generate_code(two_factor_key.replace(" ", "")) if two_factor_key else ""
+        except (ValueError, binascii.Error) as error:
+            raise ThreadsMobileLoginFailed("two_factor_key is not a valid TOTP secret") from error
+        try:
+            async with self.lock:
+                await asyncio.to_thread(self.client.login, username, password, verification_code=code)
+        except LOGIN_CREDENTIAL_ERRORS as error:
+            raise ThreadsMobileLoginFailed(f"Threads rejected the credentials or the two-factor code: {type(error).__name__}") from error
         except ACCOUNT_BLOCK_ERRORS as error:
             raise ThreadsMobileAccountBlocked(f"Threads blocked the login: {type(error).__name__}") from error
         except ClientError as error:
@@ -133,9 +167,14 @@ class ThreadsMobileClient:
         return self.client.get_settings()
 
     async def post_state(self, post_url: str) -> dict:
-        result = await self._request(f"text_feed/{media_id_from_post_url(post_url)}/replies/")
+        media_id = self._media_id(post_url)
+        result = await self._request(f"text_feed/{media_id}/replies/")
         items = (result.get("containing_thread") or {}).get("thread_items") or []
-        return (items[0].get("post") if items else None) or {}
+        for item in items:
+            post = item.get("post") or {}
+            if str(post.get("pk") or "") == media_id or str(post.get("id") or "").startswith(f"{media_id}_"):
+                return post
+        raise ThreadsMobileActionFailed("post state response does not contain the target post")
 
     async def like(self, post_url: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
         on_step = on_step or ignore_step
@@ -145,7 +184,7 @@ class ThreadsMobileClient:
             return ThreadsMobileResult(output=True, detail={"already_liked": True})
         await self._pause(VIEW_PAUSE_SECONDS)
         on_step("send_like")
-        media_id = media_id_from_post_url(post_url)
+        media_id = self._media_id(post_url)
         owner_id = str((post.get("user") or {}).get("pk") or "")
         target = f"{media_id}_{owner_id}" if owner_id else media_id
         await self._request(f"media/{target}/like/", {**self._base_data(), "media_id": target, "container_module": "ig_text_feed_timeline", "radio_type": "wifi-none"})
@@ -165,7 +204,7 @@ class ThreadsMobileClient:
         on_step("send_reply")
         data = {
             **self._base_data(),
-            "text_post_app_info": json.dumps({"reply_control": 0, "reply_id": media_id_from_post_url(post_url)}),
+            "text_post_app_info": json.dumps({"reply_control": 0, "reply_id": self._media_id(post_url)}),
             "timezone_offset": str(self.client.timezone_offset),
             "source_type": "4",
             "device_id": self.client.android_device_id,
@@ -189,7 +228,7 @@ class ThreadsMobileClient:
         await self.post_state(post_url)
         await self._pause(VIEW_PAUSE_SECONDS)
         on_step("send_repost")
-        result = await self._request("repost/create_repost/", {**self._base_data(), "media_id": media_id_from_post_url(post_url)})
+        result = await self._request("repost/create_repost/", {**self._base_data(), "media_id": self._media_id(post_url)})
         if result.get("status") != "ok" or not result.get("repost_id"):
             raise ThreadsMobileActionFailed("repost response has no repost id")
         return ThreadsMobileResult(output=True, detail={"repost_id": str(result.get("repost_id"))})
@@ -209,14 +248,22 @@ class ThreadsMobileClient:
             raise ThreadsMobileActionFailed("friendship status is not following after the follow request")
         return ThreadsMobileResult(output=True, detail={"following": bool(status.get("following")), "requested": bool(status.get("outgoing_request"))})
 
+    @staticmethod
+    def _media_id(post_url: str) -> str:
+        try:
+            return media_id_from_post_url(post_url)
+        except ThreadsWebActionFailed as error:
+            raise ThreadsMobileActionFailed(str(error)) from error
+
     def _base_data(self) -> dict:
         return {"_uid": str(self.client.user_id), "_uuid": self.client.uuid}
 
     async def _request(self, endpoint: str, data: Optional[dict] = None) -> dict:
         try:
-            if data is None:
-                return await asyncio.to_thread(self.client.private_request, endpoint)
-            return await asyncio.to_thread(self.client.private_request, endpoint, data)
+            async with self.lock:
+                if data is None:
+                    return await asyncio.to_thread(self.client.private_request, endpoint)
+                return await asyncio.to_thread(self.client.private_request, endpoint, data)
         except SESSION_ERRORS as error:
             raise ThreadsMobileSessionRejected("Threads rejected the saved session") from error
         except ACCOUNT_BLOCK_ERRORS as error:

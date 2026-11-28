@@ -1,7 +1,17 @@
+import binascii
 import json
 
 import pytest
-from instagrapi.exceptions import BadPassword, ChallengeRequired, FeedbackRequired, LoginRequired, PleaseWaitFewMinutes
+from instagrapi import Client
+from instagrapi.exceptions import (
+    BadPassword,
+    ChallengeRequired,
+    ClientError,
+    FeedbackRequired,
+    LoginRequired,
+    PleaseWaitFewMinutes,
+    TwoFactorRequired,
+)
 
 from threads_api.mobile import (
     THREADS_APP_ID,
@@ -27,8 +37,9 @@ DEVICE = {
 }
 
 
-def thread_with(post):
-    return {"status": "ok", "containing_thread": {"thread_items": [{"post": post}]}}
+def thread_with(post, ancestors=()):
+    items = [{"post": ancestor} for ancestor in ancestors] + [{"post": {"pk": int(MEDIA_ID), **post}}]
+    return {"status": "ok", "containing_thread": {"thread_items": items}}
 
 
 class FakeInstagrapi:
@@ -71,6 +82,8 @@ class FakeInstagrapi:
         self.device_settings.update(app)
 
     def totp_generate_code(self, key):
+        if key == "NOT-BASE32":
+            raise binascii.Error("bad secret")
         return "123456"
 
     def login(self, username, password, verification_code=""):
@@ -124,6 +137,7 @@ async def test_login_uses_the_threads_app_identity_and_returns_the_settings():
     ("login_error", "expected_error"),
     [
         (BadPassword("bad password"), ThreadsMobileLoginFailed),
+        (TwoFactorRequired("two factor"), ThreadsMobileLoginFailed),
         (ChallengeRequired("challenge"), ThreadsMobileAccountBlocked),
     ],
 )
@@ -230,3 +244,63 @@ async def test_repost_and_follow_check_the_response():
 async def test_requests_map_instagrapi_errors(error, expected_error):
     with pytest.raises(expected_error):
         await make_client(FakeInstagrapi([error])).post_state(POST_URL)
+
+
+@pytest.mark.asyncio
+async def test_login_rejects_an_invalid_totp_secret_before_logging_in():
+    fake = FakeInstagrapi()
+
+    with pytest.raises(ThreadsMobileLoginFailed):
+        await make_client(fake).login("threads_user", "secret", "NOT-BASE32", "")
+
+    assert fake.login_code is None
+
+
+@pytest.mark.asyncio
+async def test_post_state_uses_the_target_post_not_an_ancestor():
+    fake = FakeInstagrapi([thread_with({"has_liked": False}, ancestors=[{"pk": 1, "has_liked": True}])])
+
+    post = await make_client(fake).post_state(POST_URL)
+
+    assert post["has_liked"] is False
+
+
+@pytest.mark.asyncio
+async def test_post_state_fails_when_the_target_post_is_missing():
+    fake = FakeInstagrapi([{"status": "ok", "containing_thread": {"thread_items": [{"post": {"pk": 1}}]}}])
+
+    with pytest.raises(ThreadsMobileActionFailed):
+        await make_client(fake).post_state(POST_URL)
+
+
+@pytest.mark.asyncio
+async def test_actions_reject_non_post_urls_before_any_request():
+    fake = FakeInstagrapi()
+
+    with pytest.raises(ThreadsMobileActionFailed):
+        await make_client(fake).like("https://www.threads.com/@author")
+
+    assert fake.requests == []
+
+
+def test_instagrapi_client_blocks_automatic_post_resends(monkeypatch):
+    sent = []
+
+    def fake_send(self, endpoint, data=None, *args, **kwargs):
+        sent.append((endpoint, data))
+        return {}
+
+    def resending_private_request(self, endpoint, data=None, **kwargs):
+        self._send_private_request(endpoint, data=data)
+        return self._send_private_request(endpoint, data=data)
+
+    monkeypatch.setattr(Client, "_send_private_request", fake_send)
+    monkeypatch.setattr(Client, "private_request", resending_private_request)
+    client = ThreadsInstagrapiClient()
+
+    client.private_request("text_feed/1/replies/")
+    with pytest.raises(ClientError):
+        client.private_request("media/configure_text_only_post/", data={"caption": "x"})
+
+    assert sent == [("text_feed/1/replies/", None), ("text_feed/1/replies/", None), ("media/configure_text_only_post/", {"caption": "x"})]
+    assert client.with_challenge_flow is False and client.session_retry_total == 0
