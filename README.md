@@ -67,6 +67,7 @@ Table of content:
   - `ThreadsMobileAccountBlocked`: challenge, feedback or suspension;
   - `ThreadsMobileActionFailed`: other failures.
 - Sessions are client-specific: a threads.com browser session does not work here (`feedback_required`), and an Instagram-app session is rejected (`login_required`).
+- When Meta ships a new app build and logins start failing inside the flow, refresh the identity from the APK: see [docs/reverse-engineering.md](docs/reverse-engineering.md) (`scripts/threads_app_identity.py`).
 
 ```python
 from threads_api.mobile import ThreadsMobileClient
