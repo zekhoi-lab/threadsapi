@@ -67,7 +67,7 @@ Table of content:
   - `ThreadsMobileAccountBlocked`: challenge, feedback or suspension;
   - `ThreadsMobileActionFailed`: other failures.
 - Sessions are client-specific: a threads.com browser session does not work here (`feedback_required`), and an Instagram-app session is rejected (`login_required`).
-- When Meta ships a new app build and logins start failing inside the flow, refresh `THREADS_APP` from the APK: `pip install androguard && python scripts/threads_app_identity.py threads.apk` prints the version name and code, the bloks versioning id and the bloks login endpoints, without installing or running the APK.
+- When Meta ships a new app build and logins start failing inside the flow, refresh `THREADS_APP` from the base APK: `pip install "androguard>=4.1,<5"` (or `poetry install --with apk`), then `python scripts/threads_app_identity.py threads-base.apk`. It prints `version_name` (→ `THREADS_APP["app_version"]`), `version_code`, `bloks_versioning_id` and the bloks login actions, without installing or running the APK, and exits with an error on a bundle, a config split or an ambiguous bloks id.
 
 ```python
 from threads_api.mobile import ThreadsMobileClient
