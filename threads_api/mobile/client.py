@@ -1,0 +1,230 @@
+import asyncio
+import json
+import logging
+import random
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Optional, Union
+
+from instagrapi import Client
+from instagrapi.exceptions import (
+    AccountSuspended,
+    BadCredentials,
+    BadPassword,
+    ChallengeRequired,
+    ClientError,
+    ClientLoginRequired,
+    ClientThrottledError,
+    FeedbackRequired,
+    LoginRequired,
+    PleaseWaitFewMinutes,
+    RateLimitError,
+    SentryBlock,
+    TwoFactorRequired,
+)
+
+from threads_api.mobile.errors import (
+    ThreadsMobileAccountBlocked,
+    ThreadsMobileActionFailed,
+    ThreadsMobileLoginFailed,
+    ThreadsMobileSessionRejected,
+)
+from threads_api.web.client import THREADS_WEB_BASE_URL, media_id_from_post_url
+
+logger = logging.getLogger("threads_api.mobile")
+
+THREADS_APP_ID = "3419628305025917"
+THREADS_APP = {
+    "app_version": "458.0.0.0.109",
+    "version_code": "512807025",
+    "bloks_versioning_id": "65a59e2caacc75714a71ee9ad57d9b53a93954f3a4ceca3b5329e72b58fc3cf9",
+}
+THREADS_LOCALE = "id_ID"
+THREADS_COUNTRY = "ID"
+THREADS_COUNTRY_CODE = 62
+THREADS_TIMEZONE_OFFSET_SECONDS = 7 * 3600
+TIMELINE_DATA = {"pagination_source": "text_post_feed_threads", "reason": "cold_start_fetch"}
+VIEW_PAUSE_SECONDS = (4.0, 9.0)
+REPLY_THINK_PAUSE_SECONDS = (6.0, 12.0)
+TYPING_SECONDS_PER_CHARACTER = (0.12, 0.25)
+TYPING_PAUSE_LIMIT_SECONDS = 40.0
+ACCOUNT_BLOCK_ERRORS = (ChallengeRequired, FeedbackRequired, AccountSuspended, SentryBlock, TwoFactorRequired)
+SESSION_ERRORS = (LoginRequired, ClientLoginRequired)
+THROTTLE_ERRORS = (PleaseWaitFewMinutes, RateLimitError, ClientThrottledError)
+
+
+@dataclass(frozen=True)
+class ThreadsMobileResult:
+    output: Union[str, bool]
+    detail: dict
+
+
+class ThreadsInstagrapiClient(Client):
+    def login_flow(self) -> bool:
+        try:
+            self.private_request("feed/text_post_app_timeline/", data=dict(TIMELINE_DATA))
+        except ClientError as error:
+            logger.info("threads_mobile cold start failed: %s", type(error).__name__)
+        return True
+
+
+def barcelona_user_agent(device_settings: dict, app: dict = THREADS_APP, locale: str = THREADS_LOCALE) -> str:
+    return (
+        f"Barcelona {app['app_version']} Android ({device_settings['android_version']}/{device_settings['android_release']}; "
+        f"{device_settings['dpi']}; {device_settings['resolution']}; {device_settings['manufacturer']}; "
+        f"{device_settings['model']}; {device_settings['device']}; {device_settings['cpu']}; {locale}; {app['version_code']})"
+    )
+
+
+def ignore_step(step: str) -> None:
+    return None
+
+
+class ThreadsMobileClient:
+    def __init__(
+        self,
+        client_factory: Callable[[], Client] = ThreadsInstagrapiClient,
+        app: Optional[dict] = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ):
+        self.client = client_factory()
+        self.app = dict(app or THREADS_APP)
+        self.sleep = sleep
+
+    def apply_identity(self, proxy: str, device: Optional[dict] = None) -> None:
+        if proxy:
+            self.client.set_proxy(proxy)
+        self.client.set_locale(THREADS_LOCALE)
+        self.client.set_country(THREADS_COUNTRY)
+        self.client.set_country_code(THREADS_COUNTRY_CODE)
+        self.client.set_timezone_offset(THREADS_TIMEZONE_OFFSET_SECONDS)
+        if device:
+            self.client.set_device(device)
+        self.client.app_id = THREADS_APP_ID
+        self.client.set_app(dict(self.app))
+        self.client.user_agent = barcelona_user_agent(self.client.device_settings, self.app)
+
+    async def login(self, username: str, password: str, two_factor_key: str, proxy: str, device: Optional[dict] = None) -> dict:
+        self.apply_identity(proxy, device)
+        code = self.client.totp_generate_code(two_factor_key.replace(" ", "")) if two_factor_key else ""
+        try:
+            await asyncio.to_thread(self.client.login, username, password, verification_code=code)
+        except (BadPassword, BadCredentials) as error:
+            raise ThreadsMobileLoginFailed("Threads rejected the credentials") from error
+        except ACCOUNT_BLOCK_ERRORS as error:
+            raise ThreadsMobileAccountBlocked(f"Threads blocked the login: {type(error).__name__}") from error
+        except ClientError as error:
+            raise ThreadsMobileLoginFailed(f"Threads login failed: {type(error).__name__}") from error
+        if not self.client.authorization:
+            raise ThreadsMobileLoginFailed("Threads login returned no bearer token")
+        logger.info("threads_mobile login done")
+        return self.client.get_settings()
+
+    def load_session(self, settings: dict, proxy: str) -> None:
+        self.client.set_settings(settings)
+        if proxy:
+            self.client.set_proxy(proxy)
+        self.client.app_id = THREADS_APP_ID
+        self.client.set_app(dict(self.app))
+        self.client.user_agent = barcelona_user_agent(self.client.device_settings, self.app)
+
+    def dump_session(self) -> dict:
+        return self.client.get_settings()
+
+    async def post_state(self, post_url: str) -> dict:
+        result = await self._request(f"text_feed/{media_id_from_post_url(post_url)}/replies/")
+        items = (result.get("containing_thread") or {}).get("thread_items") or []
+        return (items[0].get("post") if items else None) or {}
+
+    async def like(self, post_url: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
+        on_step = on_step or ignore_step
+        on_step("view_post")
+        post = await self.post_state(post_url)
+        if post.get("has_liked") is True:
+            return ThreadsMobileResult(output=True, detail={"already_liked": True})
+        await self._pause(VIEW_PAUSE_SECONDS)
+        on_step("send_like")
+        media_id = media_id_from_post_url(post_url)
+        owner_id = str((post.get("user") or {}).get("pk") or "")
+        target = f"{media_id}_{owner_id}" if owner_id else media_id
+        await self._request(f"media/{target}/like/", {**self._base_data(), "media_id": target, "container_module": "ig_text_feed_timeline", "radio_type": "wifi-none"})
+        on_step("verify_like")
+        after = await self.post_state(post_url)
+        if after.get("has_liked") is not True:
+            raise ThreadsMobileActionFailed("post is not liked after the like request")
+        return ThreadsMobileResult(output=True, detail={"like_count": after.get("like_count")})
+
+    async def reply(self, post_url: str, text: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
+        on_step = on_step or ignore_step
+        on_step("view_post")
+        await self.post_state(post_url)
+        await self._pause(REPLY_THINK_PAUSE_SECONDS)
+        on_step("type_reply")
+        await self.sleep(min(len(text) * random.uniform(*TYPING_SECONDS_PER_CHARACTER), TYPING_PAUSE_LIMIT_SECONDS))
+        on_step("send_reply")
+        data = {
+            **self._base_data(),
+            "text_post_app_info": json.dumps({"reply_control": 0, "reply_id": media_id_from_post_url(post_url)}),
+            "timezone_offset": str(self.client.timezone_offset),
+            "source_type": "4",
+            "device_id": self.client.android_device_id,
+            "caption": text,
+            "upload_id": str(int(time.time() * 1000)),
+            "device": json.dumps({key: self.client.device_settings.get(key) for key in ("manufacturer", "model", "android_version", "android_release")}),
+            "publish_mode": "text_post",
+        }
+        result = await self._request("media/configure_text_only_post/", data)
+        on_step("verify_reply")
+        media = result.get("media") or {}
+        code = media.get("code")
+        if result.get("status") != "ok" or not code:
+            raise ThreadsMobileActionFailed("reply response has no post code")
+        username = (media.get("user") or {}).get("username") or self.client.username
+        return ThreadsMobileResult(output=f"{THREADS_WEB_BASE_URL}/@{username}/post/{code}", detail={"code": code})
+
+    async def repost(self, post_url: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
+        on_step = on_step or ignore_step
+        on_step("view_post")
+        await self.post_state(post_url)
+        await self._pause(VIEW_PAUSE_SECONDS)
+        on_step("send_repost")
+        result = await self._request("repost/create_repost/", {**self._base_data(), "media_id": media_id_from_post_url(post_url)})
+        if result.get("status") != "ok" or not result.get("repost_id"):
+            raise ThreadsMobileActionFailed("repost response has no repost id")
+        return ThreadsMobileResult(output=True, detail={"repost_id": str(result.get("repost_id"))})
+
+    async def follow(self, username: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
+        on_step = on_step or ignore_step
+        on_step("view_profile")
+        profile = await self._request(f"users/{username}/usernameinfo/")
+        user_id = str((profile.get("user") or {}).get("pk") or "")
+        if not user_id:
+            raise ThreadsMobileActionFailed("profile has no user id")
+        await self._pause(VIEW_PAUSE_SECONDS)
+        on_step("send_follow")
+        result = await self._request(f"friendships/create/{user_id}/", {**self._base_data(), "user_id": user_id, "radio_type": "wifi-none"})
+        status = result.get("friendship_status") or {}
+        if not (status.get("following") or status.get("outgoing_request")):
+            raise ThreadsMobileActionFailed("friendship status is not following after the follow request")
+        return ThreadsMobileResult(output=True, detail={"following": bool(status.get("following")), "requested": bool(status.get("outgoing_request"))})
+
+    def _base_data(self) -> dict:
+        return {"_uid": str(self.client.user_id), "_uuid": self.client.uuid}
+
+    async def _request(self, endpoint: str, data: Optional[dict] = None) -> dict:
+        try:
+            if data is None:
+                return await asyncio.to_thread(self.client.private_request, endpoint)
+            return await asyncio.to_thread(self.client.private_request, endpoint, data)
+        except SESSION_ERRORS as error:
+            raise ThreadsMobileSessionRejected("Threads rejected the saved session") from error
+        except ACCOUNT_BLOCK_ERRORS as error:
+            raise ThreadsMobileAccountBlocked(f"Threads blocked the account: {type(error).__name__}") from error
+        except THROTTLE_ERRORS as error:
+            raise ThreadsMobileActionFailed(f"Threads rate limited the request: {type(error).__name__}") from error
+        except ClientError as error:
+            raise ThreadsMobileActionFailed(f"Threads request failed: {type(error).__name__}") from error
+
+    async def _pause(self, bounds: tuple) -> None:
+        await self.sleep(random.uniform(*bounds))
