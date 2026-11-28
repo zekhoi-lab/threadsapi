@@ -49,6 +49,35 @@ Table of content:
 * [Contributions](#contributing-to-danie1threads-api)
 * [License](#license)
 
+# Mobile client (Threads app API)
+
+`threads_api.mobile.ThreadsMobileClient` logs in as the Threads Android app and likes, replies, reposts and follows through `i.instagram.com/api/v1`. Install with `pip install "threads-api[mobile]"` (instagrapi >= 3.2.22: bloks login and the curl_cffi transport).
+
+- **Identity:** the Threads app 458.0.0.0.109 (version code `512807025`, its bloks versioning id), app id `3419628305025917`, and a `Barcelona …` user-agent built from the device. Locale `id_ID`, country `ID`, UTC+7 by default.
+- **Login:** instagrapi's bloks CAA login with TOTP. The post-login routine is a Threads cold start instead of Instagram's reels tray, which the Threads app answers with 404.
+- **Session:** `login()` returns the settings; save them and use `load_session(settings, proxy)` next time instead of logging in again. The Barcelona user-agent is re-applied after loading.
+- **Actions** read the post (`text_feed/<id>/replies/`) first and pause like a person:
+  - `like(url)`: skips an already liked post and checks `has_liked` after;
+  - `reply(url, text)`: returns the reply URL;
+  - `repost(url)`;
+  - `follow(username)`.
+- **Errors** (`threads_api.mobile.errors`):
+  - `ThreadsMobileLoginFailed`: credentials or login flow;
+  - `ThreadsMobileSessionRejected`: re-login needed;
+  - `ThreadsMobileAccountBlocked`: challenge, feedback or suspension;
+  - `ThreadsMobileActionFailed`: other failures.
+- Sessions are client-specific: a threads.com browser session does not work here (`feedback_required`), and an Instagram-app session is rejected (`login_required`).
+
+```python
+from threads_api.mobile import ThreadsMobileClient
+
+client = ThreadsMobileClient()
+settings = await client.login("my_username", "password", "TOTP_SECRET", proxy)
+await client.like("https://www.threads.com/@user/post/CODE")
+reply = await client.reply("https://www.threads.com/@user/post/CODE", "nice post")
+print(reply.output)
+```
+
 # Web client (no browser)
 
 `threads_api.web.ThreadsWebClient` likes and replies to Threads posts through the threads.com web API, without a browser. It is separate from the mobile `ThreadsAPI` client below and needs only `curl_cffi`. The mobile client's dependencies are in the `mobile` extra: `pip install "threads-api[mobile]"`.
