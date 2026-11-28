@@ -1,0 +1,170 @@
+import json
+
+import pytest
+
+from threads_api.web import (
+    LIKE_DOC_ID,
+    ThreadsWebAccountBlocked,
+    ThreadsWebActionFailed,
+    ThreadsWebClient,
+    ThreadsWebSessionRejected,
+    media_id_from_post_url,
+    parse_post_page,
+    raise_for_response,
+)
+
+LOGGED_IN_POST_HTML = (
+    '["DTSGInitialData",[],{"token":"dtsg-token"}]["LSD",[],{"token":"lsd-token"}]'
+    '"client_revision":1056469258,"versioningID":"c879256a"'
+)
+COOKIES = [
+    {"name": "sessionid", "value": "session", "domain": ".threads.com"},
+    {"name": "csrftoken", "value": "csrf", "domain": ".threads.com"},
+    {"name": "ds_user_id", "value": "63083189722", "domain": ".threads.com"},
+]
+POST_URL = "https://www.threads.com/@author/post/B1LbfVPlwIA"
+
+
+class FakeResponse:
+    def __init__(self, status_code, text):
+        self.status_code = status_code
+        self.text = text
+        self.content = text.encode()
+
+
+class FakeCookieJar:
+    def __init__(self):
+        self.values = {}
+
+    def set(self, name, value, domain):
+        self.values[name] = value
+
+
+class FakeSession:
+    def __init__(self, page, action):
+        self.page = page
+        self.action = action
+        self.cookies = FakeCookieJar()
+        self.posts = []
+        self.options = {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exception_info):
+        return None
+
+    async def get(self, url, headers):
+        return self.page
+
+    async def post(self, url, data, headers):
+        self.posts.append((url, data, headers))
+        return self.action
+
+
+async def no_sleep(seconds):
+    return None
+
+
+def make_client(action, page=None, **options):
+    session = FakeSession(page or FakeResponse(200, LOGGED_IN_POST_HTML), action)
+
+    def session_factory(**session_options):
+        session.options = session_options
+        return session
+
+    return ThreadsWebClient(session_factory=session_factory, sleep=no_sleep, **options), session
+
+
+def test_media_id_from_post_url_decodes_the_shortcode():
+    assert media_id_from_post_url(POST_URL) == "2110901750722920960"
+    assert media_id_from_post_url("https://www.threads.com/@author/post/B-fKL9qpeab/") == "2278584739065882267"
+
+
+@pytest.mark.parametrize(
+    ("html", "expected_error"),
+    [
+        ('["LSD",[],{"token":"lsd-token"}]', ThreadsWebSessionRejected),
+        (LOGGED_IN_POST_HTML + '<div class="not-logged-in">', ThreadsWebSessionRejected),
+        ('["DTSGInitialData",[],{"token":"dtsg-token"}]', ThreadsWebActionFailed),
+    ],
+)
+def test_parse_post_page_rejects_logged_out_or_incomplete_pages(html, expected_error):
+    with pytest.raises(expected_error):
+        parse_post_page(html)
+
+
+def test_parse_post_page_reads_the_web_tokens():
+    page = parse_post_page(LOGGED_IN_POST_HTML)
+
+    assert (page.fb_dtsg, page.lsd, page.revision, page.bloks_version) == ("dtsg-token", "lsd-token", "1056469258", "c879256a")
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected_error"),
+    [
+        (200, "{}", None),
+        (403, "{}", ThreadsWebSessionRejected),
+        (200, '{"message":"login_required"}', ThreadsWebSessionRejected),
+        (400, '{"message":"checkpoint_required"}', ThreadsWebAccountBlocked),
+        (400, '{"message":"feedback_required","spam":true}', ThreadsWebAccountBlocked),
+        (429, "{}", ThreadsWebActionFailed),
+        (500, "{}", ThreadsWebActionFailed),
+    ],
+)
+def test_raise_for_response_classifies_threads_answers(status_code, body, expected_error):
+    if expected_error is None:
+        raise_for_response(status_code, body)
+    else:
+        with pytest.raises(expected_error):
+            raise_for_response(status_code, body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("like_doc_id", [None, "1234567890"])
+async def test_like_sends_the_like_mutation_and_checks_has_liked(like_doc_id):
+    options = {"like_doc_id": like_doc_id} if like_doc_id else {}
+    client, session = make_client(FakeResponse(200, '{"data":{"record":{"media":{"has_liked":true}}}}'), **options)
+    steps = []
+
+    result = await client.like(COOKIES, "http://proxy.example:5000", POST_URL, steps.append)
+
+    url, form, headers = session.posts[0]
+    assert result.output is True and result.transferred_bytes > 0
+    assert url == "https://www.threads.com/api/graphql"
+    assert form["doc_id"] == (like_doc_id or LIKE_DOC_ID) and form["av"] == "63083189722"
+    assert json.loads(form["variables"])["mediaID"] == "2110901750722920960"
+    assert (headers["X-FB-LSD"], headers["X-CSRFToken"]) == ("lsd-token", "csrf")
+    assert session.options["proxy"] == "http://proxy.example:5000"
+    assert session.cookies.values["sessionid"] == "session"
+    assert steps == ["view_post", "send_like", "verify_like"]
+
+
+@pytest.mark.asyncio
+async def test_like_fails_when_the_post_is_not_liked():
+    client, _ = make_client(FakeResponse(200, '{"data":{"record":{"media":{"has_liked":false}}}}'))
+
+    with pytest.raises(ThreadsWebActionFailed):
+        await client.like(COOKIES, "", POST_URL)
+
+
+@pytest.mark.asyncio
+async def test_reply_posts_the_reply_and_returns_its_url():
+    client, session = make_client(FakeResponse(200, '{"status":"ok","media":{"code":"DgR2fuXH4vr"}}'))
+
+    result = await client.reply(COOKIES, "", "threads_user", POST_URL, "Mantap!")
+
+    url, form, headers = session.posts[0]
+    app_info = json.loads(form["text_post_app_info"])
+    assert result.output == "https://www.threads.com/@threads_user/post/DgR2fuXH4vr"
+    assert url == "https://www.threads.com/api/v1/media/configure_text_only_post/"
+    assert (form["caption"], app_info["reply_id"], app_info["entry_point"]) == ("Mantap!", "2110901750722920960", "create_reply")
+    assert headers["X-Instagram-AJAX"] == "1056469258"
+
+
+@pytest.mark.asyncio
+async def test_reply_fails_without_a_post_code():
+    client, _ = make_client(FakeResponse(200, '{"status":"fail","message":"Maaf"}'))
+
+    with pytest.raises(ThreadsWebActionFailed):
+        await client.reply(COOKIES, "", "threads_user", POST_URL, "Mantap!")

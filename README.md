@@ -49,6 +49,30 @@ Table of content:
 * [Contributions](#contributing-to-danie1threads-api)
 * [License](#license)
 
+# Web client (no browser)
+
+`threads_api.web.ThreadsWebClient` likes and replies to Threads posts through the threads.com web API, without a browser. It is separate from the mobile `ThreadsAPI` client below and needs only `curl_cffi`. The mobile client's dependencies are in the `mobile` extra: `pip install "threads-api[mobile]"`.
+
+- **Session:** the cookies of a logged-in threads.com browser session (Playwright `context.cookies()` format: `name`, `value`, `domain`). The client does not log in.
+- **Transport:** `curl_cffi` impersonating Firefox (`impersonate="firefox133"`), through the proxy you pass. Use the same proxy the session logged in with.
+- **Human pacing:** it opens the post page first (for the `fb_dtsg` / `lsd` tokens), then waits a random pause before acting. A reply also waits for a typing time that grows with the text length (capped at 40 s).
+- **Like:** GraphQL `useTHLikeMutationLikeMutation`. Succeeds only when the response says `has_liked: true`. The persisted query id changes when Threads deploys; pass the new one with `ThreadsWebClient(like_doc_id=...)`.
+- **Reply:** `POST /api/v1/media/configure_text_only_post/` with `reply_id`. Returns the new post URL.
+- **Errors** (`threads_api.web.errors`):
+  - `ThreadsWebSessionRejected`: logged out or expired cookies.
+  - `ThreadsWebAccountBlocked`: checkpoint, challenge or action block.
+  - `ThreadsWebActionFailed`: anything else, such as an HTTP error, missing tokens or an unexpected response.
+  - All of them extend `ThreadsWebError`.
+
+```python
+from threads_api.web import ThreadsWebClient
+
+client = ThreadsWebClient()
+await client.like(cookies, proxy, "https://www.threads.com/@user/post/CODE")
+result = await client.reply(cookies, proxy, "my_username", "https://www.threads.com/@user/post/CODE", "nice post")
+print(result.output, result.transferred_bytes)
+```
+
 # Demo
 <img src="https://raw.githubusercontent.com/Danie1/threads-api/main/.github/user_example2.jpg" alt="drawing" width="500"/>
 
