@@ -26,10 +26,11 @@ POST_URL = "https://www.threads.com/@author/post/B1LbfVPlwIA"
 
 
 class FakeResponse:
-    def __init__(self, status_code, text):
+    def __init__(self, status_code, text, url="https://www.threads.com/@author/post/B1LbfVPlwIA"):
         self.status_code = status_code
         self.text = text
         self.content = text.encode()
+        self.url = url
 
 
 class FakeCookieJar:
@@ -104,8 +105,11 @@ def test_parse_post_page_reads_the_web_tokens():
     ("status_code", "body", "expected_error"),
     [
         (200, "{}", None),
+        (200, '{"status":"ok","media":{"caption":{"text":"akun saya pernah suspended, checkpoint_required"}}}', None),
         (403, "{}", ThreadsWebSessionRejected),
-        (200, '{"message":"login_required"}', ThreadsWebSessionRejected),
+        (200, '{"status":"fail","message":"login_required"}', ThreadsWebSessionRejected),
+        (200, '{"status":"fail","message":"feedback_required"}', ThreadsWebAccountBlocked),
+        (200, '{"status":"fail","message":"Maaf"}', ThreadsWebActionFailed),
         (400, '{"message":"checkpoint_required"}', ThreadsWebAccountBlocked),
         (400, '{"message":"feedback_required","spam":true}', ThreadsWebAccountBlocked),
         (429, "{}", ThreadsWebActionFailed),
@@ -165,6 +169,34 @@ async def test_reply_posts_the_reply_and_returns_its_url():
 @pytest.mark.asyncio
 async def test_reply_fails_without_a_post_code():
     client, _ = make_client(FakeResponse(200, '{"status":"fail","message":"Maaf"}'))
+
+    with pytest.raises(ThreadsWebActionFailed):
+        await client.reply(COOKIES, "", "threads_user", POST_URL, "Mantap!")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["https://www.threads.com/@author", "https://evil.example/@author/post/B1LbfVPlwIA", "javascript:alert(1)"])
+async def test_like_rejects_non_post_urls_before_any_request(url):
+    client, session = make_client(FakeResponse(200, "{}"))
+
+    with pytest.raises(ThreadsWebActionFailed):
+        await client.like(COOKIES, "", url)
+
+    assert session.posts == [] and session.options == {}
+
+
+@pytest.mark.asyncio
+async def test_post_page_redirected_to_a_challenge_is_an_account_block():
+    page = FakeResponse(200, LOGGED_IN_POST_HTML, url="https://www.threads.com/challenge/?next=%2F")
+    client, _ = make_client(FakeResponse(200, "{}"), page=page)
+
+    with pytest.raises(ThreadsWebAccountBlocked):
+        await client.like(COOKIES, "", POST_URL)
+
+
+@pytest.mark.asyncio
+async def test_reply_rejects_a_json_response_that_is_not_an_object():
+    client, _ = make_client(FakeResponse(200, '["ok"]'))
 
     with pytest.raises(ThreadsWebActionFailed):
         await client.reply(COOKIES, "", "threads_user", POST_URL, "Mantap!")

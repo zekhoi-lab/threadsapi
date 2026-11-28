@@ -35,6 +35,9 @@ TYPING_PAUSE_LIMIT_SECONDS = 40.0
 SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 ACCOUNT_BLOCK_MARKERS = ("checkpoint_required", "challenge_required", "feedback_required", "consent_required", "suspended")
 LOGGED_OUT_PAGE_MARKERS = ("not-logged-in", "loginForm")
+BLOCKED_PAGE_PATHS = ("/challenge/", "/checkpoint/", "/accounts/suspended")
+THREADS_HOSTS = frozenset({"threads.com", "www.threads.com", "threads.net", "www.threads.net"})
+POST_PATH_PATTERN = re.compile(r"^/(?:@[A-Za-z0-9._]+/)?post/([A-Za-z0-9_-]+)/?$")
 
 
 @dataclass(frozen=True)
@@ -51,8 +54,16 @@ class ThreadsWebResult:
     transferred_bytes: int
 
 
+def post_code_from_url(post_url: str) -> str:
+    parsed = urlparse(post_url.strip())
+    match = POST_PATH_PATTERN.match(parsed.path)
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in THREADS_HOSTS or match is None:
+        raise ThreadsWebActionFailed("url is not a Threads post link")
+    return match.group(1)
+
+
 def media_id_from_post_url(post_url: str) -> str:
-    code = urlparse(post_url).path.rstrip("/").split("/")[-1][:11]
+    code = post_code_from_url(post_url)[:11]
     media_id = 0
     for character in code:
         media_id = media_id * 64 + SHORTCODE_ALPHABET.index(character)
@@ -85,15 +96,27 @@ def parse_post_page(html: str) -> ThreadsWebPage:
 
 
 def raise_for_response(status_code: int, body: str) -> None:
-    lowered = body.lower()
+    if status_code == 200:
+        try:
+            payload = json.loads(body) if body else {}
+        except ValueError:
+            return
+        if not isinstance(payload, dict) or payload.get("status") != "fail":
+            return
+        raise_for_signal(status_code, " ".join(str(payload.get(key) or "") for key in ("message", "error_type")))
+        raise ThreadsWebActionFailed("Threads answered status fail")
+    raise_for_signal(status_code, body)
+    if status_code == 429:
+        raise ThreadsWebActionFailed("Threads rate limited the request (HTTP 429)")
+    raise ThreadsWebActionFailed(f"Threads answered HTTP {status_code}")
+
+
+def raise_for_signal(status_code: int, signal: str) -> None:
+    lowered = signal.lower()
     if any(marker in lowered for marker in ACCOUNT_BLOCK_MARKERS):
         raise ThreadsWebAccountBlocked(f"Threads blocked the account (HTTP {status_code})")
     if status_code in (401, 403) or "login_required" in lowered:
         raise ThreadsWebSessionRejected(f"Threads rejected the saved session (HTTP {status_code})")
-    if status_code == 429:
-        raise ThreadsWebActionFailed("Threads rate limited the request (HTTP 429)")
-    if status_code != 200:
-        raise ThreadsWebActionFailed(f"Threads answered HTTP {status_code}")
 
 
 def ignore_step(step: str) -> None:
@@ -119,13 +142,14 @@ class ThreadsWebClient:
         self, cookies: list, proxy: str, post_url: str, on_step: Optional[Callable[[str], None]] = None
     ) -> ThreadsWebResult:
         on_step = on_step or ignore_step
+        media_id = media_id_from_post_url(post_url)
         async with self._open_session(cookies, proxy) as session:
             transferred_bytes = [0]
             page = await self._view_post(session, post_url, transferred_bytes, on_step)
             await self._pause(VIEW_PAUSE_SECONDS)
             on_step("send_like")
             variables = {
-                "mediaID": media_id_from_post_url(post_url),
+                "mediaID": media_id,
                 "requestData": {
                     "barcelona_source_reply_id_str": None,
                     "client_position": 0,
@@ -178,6 +202,7 @@ class ThreadsWebClient:
         on_step: Optional[Callable[[str], None]] = None,
     ) -> ThreadsWebResult:
         on_step = on_step or ignore_step
+        reply_id = media_id_from_post_url(post_url)
         async with self._open_session(cookies, proxy) as session:
             transferred_bytes = [0]
             page = await self._view_post(session, post_url, transferred_bytes, on_step)
@@ -199,7 +224,7 @@ class ThreadsWebClient:
                 "link_preview_default_render_style": None,
                 "quoted_post_id": None,
                 "reply_control": 0,
-                "reply_id": media_id_from_post_url(post_url),
+                "reply_id": reply_id,
                 "self_thread_context_id": str(uuid.uuid4()),
                 "snippet_attachment": None,
                 "special_effects_enabled_str": None,
@@ -236,6 +261,8 @@ class ThreadsWebClient:
                 response = json.loads(body)
             except ValueError as error:
                 raise ThreadsWebActionFailed("reply response is not JSON") from error
+            if not isinstance(response, dict):
+                raise ThreadsWebActionFailed("reply response is not a JSON object")
             code = (response.get("media") or {}).get("code")
             if response.get("status") != "ok" or not code:
                 raise ThreadsWebActionFailed(f"reply response has no post code (status {response.get('status')!r})")
@@ -257,6 +284,9 @@ class ThreadsWebClient:
         except RequestException as error:
             raise ThreadsWebActionFailed(f"post page request failed: {type(error).__name__}") from error
         transferred_bytes[0] += len(response.content)
+        final_path = urlparse(str(getattr(response, "url", "") or "")).path
+        if any(final_path.startswith(blocked) for blocked in BLOCKED_PAGE_PATHS):
+            raise ThreadsWebAccountBlocked(f"post page redirected to {final_path.split('?')[0]}")
         raise_for_response(response.status_code, "")
         return parse_post_page(response.text)
 
