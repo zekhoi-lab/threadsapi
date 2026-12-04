@@ -1,5 +1,6 @@
 import asyncio
 import binascii
+import hashlib
 import json
 import logging
 import random
@@ -107,6 +108,44 @@ class ThreadsInstagrapiClient(Client):
         return True
 
 
+def android_device(android_version: int, dpi: str, resolution: str, manufacturer: str, model: str, device: str, cpu: str) -> dict:
+    return {
+        "android_version": android_version,
+        "android_release": str(android_version - 20),
+        "dpi": dpi,
+        "resolution": resolution,
+        "manufacturer": manufacturer,
+        "model": model,
+        "device": device,
+        "cpu": cpu,
+    }
+
+
+ANDROID_DEVICES = (
+    android_device(34, "450dpi", "1080x2340", "samsung", "SM-A155F", "a15", "mt6789"),
+    android_device(34, "450dpi", "1080x2408", "samsung", "SM-A145F", "a14", "mt6769t"),
+    android_device(34, "450dpi", "1080x2340", "samsung", "SM-A256E", "a25x", "s5e8835"),
+    android_device(34, "450dpi", "1080x2340", "samsung", "SM-A546E", "a54x", "s5e8835"),
+    android_device(34, "450dpi", "1080x2400", "samsung", "SM-A057F", "a05s", "qcom"),
+    android_device(34, "450dpi", "1080x2340", "samsung", "SM-A346E", "a34x", "mt6877"),
+    android_device(34, "450dpi", "1080x2340", "samsung", "SM-S911B", "dm1q", "qcom"),
+    android_device(34, "450dpi", "1080x2316", "samsung", "SM-S918B", "dm3q", "qcom"),
+    android_device(33, "450dpi", "1080x2400", "samsung", "SM-M236B", "m23xq", "qcom"),
+    android_device(33, "440dpi", "1080x2400", "Xiaomi/Redmi", "23021RAA2Y", "tapas", "qcom"),
+    android_device(34, "440dpi", "1080x2400", "Xiaomi/Redmi", "23129RAA4G", "sapphire", "qcom"),
+    android_device(33, "320dpi", "720x1600", "Xiaomi/Redmi", "23106RN0DA", "gale", "mt6768"),
+    android_device(33, "440dpi", "1080x2400", "Xiaomi/Redmi", "2201117TG", "spes", "qcom"),
+    android_device(34, "440dpi", "1080x2400", "Xiaomi/POCO", "23049PCD8G", "marble", "qcom"),
+    android_device(34, "440dpi", "1220x2712", "Xiaomi/POCO", "23122PCD1G", "duchamp", "mt6897"),
+    android_device(33, "320dpi", "720x1612", "OPPO", "CPH2387", "OP4F7FL1", "mt6765"),
+)
+
+
+def device_for_username(username: str) -> dict:
+    digest = hashlib.sha256(username.lower().encode()).digest()
+    return dict(ANDROID_DEVICES[int.from_bytes(digest[:4], "big") % len(ANDROID_DEVICES)])
+
+
 def barcelona_user_agent(device_settings: dict, app: dict = THREADS_APP, locale: str = THREADS_LOCALE) -> str:
     return (
         f"Barcelona {app['app_version']} Android ({device_settings['android_version']}/{device_settings['android_release']}; "
@@ -130,6 +169,7 @@ class ThreadsMobileClient:
         self.app = dict(app or THREADS_APP)
         self.sleep = sleep
         self.lock = asyncio.Lock()
+        self.session_loaded = False
 
     def apply_identity(self, proxy: str, device: Optional[dict] = None) -> None:
         if proxy:
@@ -145,7 +185,7 @@ class ThreadsMobileClient:
         self.client.user_agent = barcelona_user_agent(self.client.device_settings, self.app)
 
     async def login(self, username: str, password: str, two_factor_key: str, proxy: str, device: Optional[dict] = None) -> dict:
-        self.apply_identity(proxy, device)
+        self.apply_identity(proxy, device or (None if self.session_loaded else device_for_username(username)))
         try:
             code = self.client.totp_generate_code(two_factor_key.replace(" ", "")) if two_factor_key else ""
         except (ValueError, binascii.Error) as error:
@@ -170,6 +210,7 @@ class ThreadsMobileClient:
 
     def load_session(self, settings: dict, proxy: str) -> None:
         self.client.set_settings(settings)
+        self.session_loaded = True
         if proxy:
             self.client.set_proxy(proxy)
         self.client.app_id = THREADS_APP_ID
