@@ -4,6 +4,7 @@ import json
 import pytest
 from instagrapi import Client
 from instagrapi.exceptions import (
+    AccountSuspended,
     BadPassword,
     ChallengeRequired,
     ClientConnectionError,
@@ -141,21 +142,25 @@ async def test_login_uses_the_threads_app_identity_and_returns_the_settings():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("login_error", "expected_error"),
+    ("login_error", "expected_error", "expected_reason"),
     [
-        (BadPassword("bad password"), ThreadsMobileLoginFailed),
-        (TwoFactorRequired("two factor"), ThreadsMobileLoginFailed),
-        (ChallengeRequired("challenge"), ThreadsMobileAccountBlocked),
-        (UserNotFound("no user"), ThreadsMobileLoginFailed),
-        (ClientConnectionError("proxy reset"), ThreadsMobileActionFailed),
-        (ClientNeedsUpgradeError("upgrade"), ThreadsMobileActionFailed),
+        (BadPassword("bad password"), ThreadsMobileLoginFailed, "wrong_credentials"),
+        (TwoFactorRequired("two factor"), ThreadsMobileLoginFailed, "two_factor_failed"),
+        (ChallengeRequired("challenge"), ThreadsMobileAccountBlocked, "checkpoint"),
+        (AccountSuspended("suspended"), ThreadsMobileAccountBlocked, "suspended"),
+        (FeedbackRequired("feedback"), ThreadsMobileAccountBlocked, "feedback_required"),
+        (UserNotFound("no user"), ThreadsMobileLoginFailed, "wrong_credentials"),
+        (ClientConnectionError("proxy reset"), ThreadsMobileActionFailed, "network"),
+        (ClientNeedsUpgradeError("upgrade"), ThreadsMobileActionFailed, "action_failed"),
     ],
 )
-async def test_login_maps_instagrapi_errors(login_error, expected_error):
+async def test_login_maps_instagrapi_errors(login_error, expected_error, expected_reason):
     client = make_client(FakeInstagrapi(login_error=login_error))
 
-    with pytest.raises(expected_error):
+    with pytest.raises(expected_error) as error_info:
         await client.login("threads_user", "secret", "", "")
+
+    assert error_info.value.reason == expected_reason
 
 
 def test_device_for_username_is_stable_per_account_and_varies_across_accounts():
@@ -185,8 +190,10 @@ async def test_login_reports_a_caa_fallback_as_an_account_block():
     error.caa_initial_outcome = {"result": {"layout": "CAA_LOGIN_FALLBACK:fallback_triggered CAA_LOGIN_FORM:account_list"}}
     client = make_client(FakeInstagrapi(login_error=error))
 
-    with pytest.raises(ThreadsMobileAccountBlocked):
+    with pytest.raises(ThreadsMobileAccountBlocked) as error_info:
         await client.login("threads_user", "secret", "", "")
+
+    assert error_info.value.reason == "approval_required"
 
 
 def test_load_session_keeps_the_barcelona_user_agent():

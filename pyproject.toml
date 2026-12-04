@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "threads-api"
-version = "1.6.0"
+version = "1.7.0"
 description = "Unofficial Python client for Meta Threads"
 authors = ["Danie1"]
 readme = "README.md"

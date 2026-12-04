@@ -12,6 +12,9 @@ from typing import Optional, Union
 from instagrapi import Client
 from instagrapi.exceptions import (
     AccountSuspended,
+    ClientConnectionError,
+    ClientIncompleteReadError,
+    ClientRequestTimeout,
     BadCredentials,
     BadPassword,
     ChallengeRequired,
@@ -27,6 +30,7 @@ from instagrapi.exceptions import (
     UserNotFound,
 )
 
+from threads_api import reasons
 from threads_api.mobile.errors import (
     ThreadsMobileAccountBlocked,
     ThreadsMobileActionFailed,
@@ -58,6 +62,23 @@ LOGIN_CREDENTIAL_ERRORS = (BadPassword, BadCredentials, TwoFactorRequired, UserN
 SESSION_ERRORS = (LoginRequired, ClientLoginRequired)
 THROTTLE_ERRORS = (PleaseWaitFewMinutes, RateLimitError, ClientThrottledError)
 CAA_FALLBACK_MARKER = "CAA_LOGIN_FALLBACK:"
+NETWORK_ERRORS = (ClientConnectionError, ClientRequestTimeout, ClientIncompleteReadError)
+
+
+def block_reason(error: Exception) -> str:
+    if isinstance(error, AccountSuspended):
+        return reasons.SUSPENDED
+    if isinstance(error, FeedbackRequired):
+        return reasons.FEEDBACK_REQUIRED
+    return reasons.CHECKPOINT
+
+
+def client_error_reason(error: Exception) -> str:
+    if isinstance(error, THROTTLE_ERRORS):
+        return reasons.RATE_LIMITED
+    if isinstance(error, NETWORK_ERRORS):
+        return reasons.NETWORK
+    return reasons.ACTION_FAILED
 
 
 @dataclass(frozen=True)
@@ -189,20 +210,22 @@ class ThreadsMobileClient:
         try:
             code = self.client.totp_generate_code(two_factor_key.replace(" ", "")) if two_factor_key else ""
         except (ValueError, binascii.Error) as error:
-            raise ThreadsMobileLoginFailed("two_factor_key is not a valid TOTP secret") from error
+            raise ThreadsMobileLoginFailed("two_factor_key is not a valid TOTP secret", reasons.TWO_FACTOR_FAILED) from error
         try:
             async with self.lock:
                 await asyncio.to_thread(self.client.login, username, password, verification_code=code)
         except LOGIN_CREDENTIAL_ERRORS as error:
-            raise ThreadsMobileLoginFailed(f"Threads rejected the credentials or the two-factor code: {type(error).__name__}") from error
+            reason = reasons.TWO_FACTOR_FAILED if isinstance(error, TwoFactorRequired) else reasons.WRONG_CREDENTIALS
+            raise ThreadsMobileLoginFailed(f"Threads rejected the credentials or the two-factor code: {type(error).__name__}", reason) from error
         except ACCOUNT_BLOCK_ERRORS as error:
-            raise ThreadsMobileAccountBlocked(f"Threads blocked the login: {type(error).__name__}") from error
+            raise ThreadsMobileAccountBlocked(f"Threads blocked the login: {type(error).__name__}", block_reason(error)) from error
         except ClientError as error:
             if CAA_FALLBACK_MARKER in json.dumps(getattr(error, "caa_initial_outcome", None) or {}, default=str):
                 raise ThreadsMobileAccountBlocked(
-                    "Threads did not accept this login: it asks for approval on another device or account recovery (CAA fallback)"
+                    "Threads did not accept this login: it asks for approval on another device or account recovery (CAA fallback)",
+                    reasons.APPROVAL_REQUIRED,
                 ) from error
-            raise ThreadsMobileActionFailed(f"Threads login failed: {type(error).__name__}") from error
+            raise ThreadsMobileActionFailed(f"Threads login failed: {type(error).__name__}", client_error_reason(error)) from error
         if not self.client.authorization:
             raise ThreadsMobileLoginFailed("Threads login returned no bearer token")
         logger.info("threads_mobile login done")
@@ -326,11 +349,11 @@ class ThreadsMobileClient:
         except SESSION_ERRORS as error:
             raise ThreadsMobileSessionRejected("Threads rejected the saved session") from error
         except ACCOUNT_BLOCK_ERRORS as error:
-            raise ThreadsMobileAccountBlocked(f"Threads blocked the account: {type(error).__name__}") from error
+            raise ThreadsMobileAccountBlocked(f"Threads blocked the account: {type(error).__name__}", block_reason(error)) from error
         except THROTTLE_ERRORS as error:
-            raise ThreadsMobileActionFailed(f"Threads rate limited the request: {type(error).__name__}") from error
+            raise ThreadsMobileActionFailed(f"Threads rate limited the request: {type(error).__name__}", reasons.RATE_LIMITED) from error
         except ClientError as error:
-            raise ThreadsMobileActionFailed(f"Threads request failed: {type(error).__name__}") from error
+            raise ThreadsMobileActionFailed(f"Threads request failed: {type(error).__name__}", client_error_reason(error)) from error
 
     async def _pause(self, bounds: tuple) -> None:
         await self.sleep(random.uniform(*bounds))

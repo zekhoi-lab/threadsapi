@@ -233,12 +233,37 @@ async def test_like_rejects_non_post_urls_before_any_request(url):
 
 
 @pytest.mark.asyncio
-async def test_post_page_redirected_to_a_challenge_is_an_account_block():
-    page = FakeResponse(200, LOGGED_IN_POST_HTML, url="https://www.threads.com/challenge/?next=%2F")
-    client, _ = make_client(FakeResponse(200, "{}"), page=page)
+@pytest.mark.parametrize(
+    ("url", "html", "expected_reason"),
+    [
+        ("https://www.threads.com/challenge/?next=%2F", LOGGED_IN_POST_HTML, "checkpoint"),
+        ("https://www.threads.com/accounts/suspended/?next=%2F", '{"__dr":"BarcelonaUFACRoot.entrypoint"}', "human_verification_required"),
+        ("https://www.threads.com/accounts/suspended/", "Kami menangguhkan akun Anda", "suspended"),
+    ],
+)
+async def test_post_page_redirected_to_a_block_page_is_an_account_block_with_its_reason(url, html, expected_reason):
+    client, _ = make_client(FakeResponse(200, "{}"), page=FakeResponse(200, html, url=url))
 
-    with pytest.raises(ThreadsWebAccountBlocked):
+    with pytest.raises(ThreadsWebAccountBlocked) as error_info:
         await client.like(COOKIES, "", POST_URL)
+
+    assert error_info.value.reason == expected_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "html", "expected_status"),
+    [
+        ("https://www.threads.com/", LOGGED_IN_POST_HTML, "active"),
+        ("https://www.threads.com/auth_platform/afad/?apc=token", "", "approval_required"),
+        ("https://www.threads.com/accounts/suspended/", '{"__dr":"BarcelonaUFACRoot.entrypoint"}', "human_verification_required"),
+        ("https://www.threads.com/login/", '<div id="loginForm"></div>', "session_expired"),
+    ],
+)
+async def test_account_status_reads_where_the_home_page_lands(url, html, expected_status):
+    client, _ = make_client(FakeResponse(200, "{}"), page=FakeResponse(200, html, url=url))
+
+    assert await client.account_status(COOKIES, "") == expected_status
 
 
 @pytest.mark.asyncio
