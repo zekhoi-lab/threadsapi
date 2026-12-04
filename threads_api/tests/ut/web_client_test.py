@@ -4,6 +4,8 @@ import pytest
 
 from threads_api.web import (
     LIKE_DOC_ID,
+    REPOST_DOC_ID,
+    REPOST_MENU_DOC_ID,
     ThreadsWebAccountBlocked,
     ThreadsWebActionFailed,
     ThreadsWebClient,
@@ -60,7 +62,7 @@ class FakeSession:
 
     async def post(self, url, data, headers):
         self.posts.append((url, data, headers))
-        return self.action
+        return self.action.pop(0) if isinstance(self.action, list) else self.action
 
 
 async def no_sleep(seconds):
@@ -150,6 +152,51 @@ async def test_like_fails_when_the_post_is_not_liked():
 
     with pytest.raises(ThreadsWebActionFailed):
         await client.like(COOKIES, "", POST_URL)
+
+
+
+def repost_menu(reposted, can_repost=True):
+    share_info = {"is_reposted_by_viewer": reposted, "can_repost": can_repost}
+    return FakeResponse(200, json.dumps({"data": {"media": {"text_post_app_info": {"share_info": share_info}}}}))
+
+
+def repost_record(reposted):
+    reposted_post = {"text_post_app_info": {"share_info": {"is_reposted_by_viewer": reposted}}}
+    return FakeResponse(200, json.dumps({"data": {"record": {"repost": {"text_post_app_info": {"share_info": {"reposted_post": reposted_post}}}}}}))
+
+
+@pytest.mark.asyncio
+async def test_repost_checks_the_menu_then_sends_the_repost_mutation():
+    client, session = make_client([repost_menu(False), repost_record(True)])
+    steps = []
+
+    result = await client.repost(COOKIES, "", POST_URL, steps.append)
+
+    (_, menu_form, _), (url, form, headers) = session.posts
+    assert result.output is True
+    assert menu_form["doc_id"] == REPOST_MENU_DOC_ID
+    assert url == "https://www.threads.com/api/graphql" and form["doc_id"] == REPOST_DOC_ID
+    assert json.loads(form["variables"]) == {"mediaID": "2110901750722920960", "containerModule": "ig_text_post_permalink"}
+    assert headers["X-FB-Friendly-Name"] == "useTHCreateRepostMutation"
+    assert steps == ["view_post", "open_repost_menu", "send_repost", "verify_repost"]
+
+
+@pytest.mark.asyncio
+async def test_repost_does_not_send_when_the_post_is_already_reposted():
+    client, session = make_client([repost_menu(True)])
+
+    result = await client.repost(COOKIES, "", POST_URL)
+
+    assert result.output is True and len(session.posts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responses", [[repost_menu(False), repost_record(False)], [repost_menu(False, can_repost=False)], [FakeResponse(200, "{}")]])
+async def test_repost_fails_when_threads_does_not_confirm_or_allow_it(responses):
+    client, _ = make_client(responses)
+
+    with pytest.raises(ThreadsWebActionFailed):
+        await client.repost(COOKIES, "", POST_URL)
 
 
 @pytest.mark.asyncio
