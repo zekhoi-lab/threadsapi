@@ -27,8 +27,14 @@ THREADS_WEB_LANGUAGE = "id-ID,id;q=0.9,en;q=0.5"
 REQUEST_TIMEOUT_SECONDS = 30
 LIKE_DOC_ID = "29134644422857818"
 LIKE_FRIENDLY_NAME = "useTHLikeMutationLikeMutation"
+REPOST_DOC_ID = "29581270998169101"
+REPOST_FRIENDLY_NAME = "useTHCreateRepostMutation"
+REPOST_MENU_DOC_ID = "40373937008888182"
+REPOST_MENU_FRIENDLY_NAME = "BarcelonaRepostMenuPopoverQuery"
+POST_CONTAINER_MODULE = "ig_text_post_permalink"
 POST_PAGE_NAV_CHAIN = "BarcelonaPostColumnPage:ig_text_post_permalink:1:via_cold_start"
 VIEW_PAUSE_SECONDS = (4.0, 9.0)
+MENU_PAUSE_SECONDS = (1.5, 4.0)
 REPLY_THINK_PAUSE_SECONDS = (6.0, 12.0)
 TYPING_SECONDS_PER_CHARACTER = (0.12, 0.25)
 TYPING_PAUSE_LIMIT_SECONDS = 40.0
@@ -128,12 +134,16 @@ class ThreadsWebClient:
         self,
         session_factory: Callable[..., AsyncSession] = AsyncSession,
         like_doc_id: str = LIKE_DOC_ID,
+        repost_doc_id: str = REPOST_DOC_ID,
+        repost_menu_doc_id: str = REPOST_MENU_DOC_ID,
         impersonate: str = THREADS_WEB_IMPERSONATE,
         timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.session_factory = session_factory
         self.like_doc_id = like_doc_id
+        self.repost_doc_id = repost_doc_id
+        self.repost_menu_doc_id = repost_menu_doc_id
         self.impersonate = impersonate
         self.timeout_seconds = timeout_seconds
         self.sleep = sleep
@@ -153,7 +163,7 @@ class ThreadsWebClient:
                 "requestData": {
                     "barcelona_source_reply_id_str": None,
                     "client_position": 0,
-                    "container_module": "ig_text_post_permalink",
+                    "container_module": POST_CONTAINER_MODULE,
                     "logging_info_token": None,
                     "nav_chain": POST_PAGE_NAV_CHAIN,
                     "query_text": None,
@@ -161,27 +171,7 @@ class ThreadsWebClient:
                     "serp_session_id": None,
                 },
             }
-            form = {
-                "av": cookie_value(cookies, "ds_user_id"),
-                "__user": "0",
-                "__a": "1",
-                "__comet_req": "29",
-                "fb_dtsg": page.fb_dtsg,
-                "jazoest": jazoest(page.fb_dtsg),
-                "lsd": page.lsd,
-                "fb_api_caller_class": "RelayModern",
-                "fb_api_req_friendly_name": LIKE_FRIENDLY_NAME,
-                "variables": json.dumps(variables, separators=(",", ":")),
-                "server_timestamps": "true",
-                "doc_id": self.like_doc_id,
-            }
-            headers = {
-                **self._action_headers(cookies, post_url),
-                "Content-Type": "application/x-www-form-urlencoded",
-                "X-FB-Friendly-Name": LIKE_FRIENDLY_NAME,
-                "X-FB-LSD": page.lsd,
-            }
-            body = await self._post(session, f"{THREADS_WEB_BASE_URL}/api/graphql", form, headers, transferred_bytes)
+            body = await self._graphql(session, cookies, post_url, page, LIKE_FRIENDLY_NAME, self.like_doc_id, variables, transferred_bytes)
             on_step("verify_like")
             try:
                 has_liked = json.loads(body)["data"]["record"]["media"]["has_liked"]
@@ -190,6 +180,45 @@ class ThreadsWebClient:
             if has_liked is not True:
                 raise ThreadsWebActionFailed("like response says the post is not liked")
             logger.info("threads_web like done transferred_bytes=%s", transferred_bytes[0])
+            return ThreadsWebResult(output=True, transferred_bytes=transferred_bytes[0])
+
+    async def repost(
+        self, cookies: list, proxy: str, post_url: str, on_step: Optional[Callable[[str], None]] = None
+    ) -> ThreadsWebResult:
+        on_step = on_step or ignore_step
+        media_id = media_id_from_post_url(post_url)
+        async with self._open_session(cookies, proxy) as session:
+            transferred_bytes = [0]
+            page = await self._view_post(session, post_url, transferred_bytes, on_step)
+            await self._pause(VIEW_PAUSE_SECONDS)
+            on_step("open_repost_menu")
+            menu_variables = {"mediaID": media_id, "__relay_internal__pv__BarcelonaHasDearAlgoProductionrelayprovider": False}
+            menu_body = await self._graphql(
+                session, cookies, post_url, page, REPOST_MENU_FRIENDLY_NAME, self.repost_menu_doc_id, menu_variables, transferred_bytes
+            )
+            try:
+                share_info = json.loads(menu_body)["data"]["media"]["text_post_app_info"]["share_info"]
+                already_reposted = share_info["is_reposted_by_viewer"]
+            except (ValueError, KeyError, TypeError) as error:
+                raise ThreadsWebActionFailed("repost menu response has no share_info") from error
+            if already_reposted is True:
+                logger.info("threads_web repost skipped, already reposted")
+                return ThreadsWebResult(output=True, transferred_bytes=transferred_bytes[0])
+            if share_info.get("can_repost") is False:
+                raise ThreadsWebActionFailed("Threads does not allow reposting this post")
+            await self._pause(MENU_PAUSE_SECONDS)
+            on_step("send_repost")
+            variables = {"mediaID": media_id, "containerModule": POST_CONTAINER_MODULE}
+            body = await self._graphql(session, cookies, post_url, page, REPOST_FRIENDLY_NAME, self.repost_doc_id, variables, transferred_bytes)
+            on_step("verify_repost")
+            try:
+                reposted_post = json.loads(body)["data"]["record"]["repost"]["text_post_app_info"]["share_info"]["reposted_post"]
+                reposted = reposted_post["text_post_app_info"]["share_info"]["is_reposted_by_viewer"]
+            except (ValueError, KeyError, TypeError) as error:
+                raise ThreadsWebActionFailed("repost response has no reposted post") from error
+            if reposted is not True:
+                raise ThreadsWebActionFailed("repost response says the post is not reposted")
+            logger.info("threads_web repost done transferred_bytes=%s", transferred_bytes[0])
             return ThreadsWebResult(output=True, transferred_bytes=transferred_bytes[0])
 
     async def reply(
@@ -289,6 +318,39 @@ class ThreadsWebClient:
             raise ThreadsWebAccountBlocked(f"post page redirected to {final_path.split('?')[0]}")
         raise_for_response(response.status_code, "")
         return parse_post_page(response.text)
+
+    async def _graphql(
+        self,
+        session: AsyncSession,
+        cookies: list,
+        post_url: str,
+        page: ThreadsWebPage,
+        friendly_name: str,
+        doc_id: str,
+        variables: dict,
+        transferred_bytes: list,
+    ) -> str:
+        form = {
+            "av": cookie_value(cookies, "ds_user_id"),
+            "__user": "0",
+            "__a": "1",
+            "__comet_req": "29",
+            "fb_dtsg": page.fb_dtsg,
+            "jazoest": jazoest(page.fb_dtsg),
+            "lsd": page.lsd,
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": friendly_name,
+            "variables": json.dumps(variables, separators=(",", ":")),
+            "server_timestamps": "true",
+            "doc_id": doc_id,
+        }
+        headers = {
+            **self._action_headers(cookies, post_url),
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-FB-Friendly-Name": friendly_name,
+            "X-FB-LSD": page.lsd,
+        }
+        return await self._post(session, f"{THREADS_WEB_BASE_URL}/api/graphql", form, headers, transferred_bytes)
 
     async def _post(self, session: AsyncSession, url: str, form: dict, headers: dict, transferred_bytes: list) -> str:
         try:
