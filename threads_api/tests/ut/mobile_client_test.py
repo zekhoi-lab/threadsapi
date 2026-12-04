@@ -6,11 +6,14 @@ from instagrapi import Client
 from instagrapi.exceptions import (
     BadPassword,
     ChallengeRequired,
+    ClientConnectionError,
     ClientError,
+    ClientNeedsUpgradeError,
     FeedbackRequired,
     LoginRequired,
     PleaseWaitFewMinutes,
     TwoFactorRequired,
+    UserNotFound,
 )
 
 from threads_api.mobile import (
@@ -139,6 +142,9 @@ async def test_login_uses_the_threads_app_identity_and_returns_the_settings():
         (BadPassword("bad password"), ThreadsMobileLoginFailed),
         (TwoFactorRequired("two factor"), ThreadsMobileLoginFailed),
         (ChallengeRequired("challenge"), ThreadsMobileAccountBlocked),
+        (UserNotFound("no user"), ThreadsMobileLoginFailed),
+        (ClientConnectionError("proxy reset"), ThreadsMobileActionFailed),
+        (ClientNeedsUpgradeError("upgrade"), ThreadsMobileActionFailed),
     ],
 )
 async def test_login_maps_instagrapi_errors(login_error, expected_error):
