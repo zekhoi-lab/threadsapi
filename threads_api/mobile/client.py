@@ -56,6 +56,7 @@ ACCOUNT_BLOCK_ERRORS = (ChallengeRequired, FeedbackRequired, AccountSuspended, S
 LOGIN_CREDENTIAL_ERRORS = (BadPassword, BadCredentials, TwoFactorRequired, UserNotFound)
 SESSION_ERRORS = (LoginRequired, ClientLoginRequired)
 THROTTLE_ERRORS = (PleaseWaitFewMinutes, RateLimitError, ClientThrottledError)
+CAA_FALLBACK_MARKER = "CAA_LOGIN_FALLBACK:"
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,10 @@ class ThreadsMobileClient:
         except ACCOUNT_BLOCK_ERRORS as error:
             raise ThreadsMobileAccountBlocked(f"Threads blocked the login: {type(error).__name__}") from error
         except ClientError as error:
+            if CAA_FALLBACK_MARKER in json.dumps(getattr(error, "caa_initial_outcome", None) or {}, default=str):
+                raise ThreadsMobileAccountBlocked(
+                    "Threads did not accept this login: it asks for approval on another device or account recovery (CAA fallback)"
+                ) from error
             raise ThreadsMobileActionFailed(f"Threads login failed: {type(error).__name__}") from error
         if not self.client.authorization:
             raise ThreadsMobileLoginFailed("Threads login returned no bearer token")
