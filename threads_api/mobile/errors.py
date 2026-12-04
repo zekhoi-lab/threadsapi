@@ -1,18 +1,25 @@
+from threads_api import reasons
+
+
 class ThreadsMobileError(Exception):
-    pass
+    default_reason = reasons.ACTION_FAILED
+
+    def __init__(self, message: str = "", reason: str = ""):
+        super().__init__(message)
+        self.reason = reason or self.default_reason
 
 
 class ThreadsMobileLoginFailed(ThreadsMobileError):
-    pass
+    default_reason = reasons.WRONG_CREDENTIALS
 
 
 class ThreadsMobileSessionRejected(ThreadsMobileError):
-    pass
+    default_reason = reasons.SESSION_EXPIRED
 
 
 class ThreadsMobileAccountBlocked(ThreadsMobileError):
-    pass
+    default_reason = reasons.CHECKPOINT
 
 
 class ThreadsMobileActionFailed(ThreadsMobileError):
-    pass
+    default_reason = reasons.ACTION_FAILED

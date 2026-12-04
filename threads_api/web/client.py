@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException
 
+from threads_api import reasons
 from threads_api.web.errors import ThreadsWebAccountBlocked, ThreadsWebActionFailed, ThreadsWebSessionRejected
 
 logger = logging.getLogger("threads_api.web")
@@ -41,7 +42,8 @@ TYPING_PAUSE_LIMIT_SECONDS = 40.0
 SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 ACCOUNT_BLOCK_MARKERS = ("checkpoint_required", "challenge_required", "feedback_required", "consent_required", "suspended")
 LOGGED_OUT_PAGE_MARKERS = ("not-logged-in", "loginForm")
-BLOCKED_PAGE_PATHS = ("/challenge/", "/checkpoint/", "/accounts/suspended")
+BLOCKED_PAGE_PATHS = ("/challenge/", "/checkpoint/", "/accounts/suspended", "/auth_platform")
+APPROVAL_PAGE_PATH = "/auth_platform/afad"
 THREADS_HOSTS = frozenset({"threads.com", "www.threads.com", "threads.net", "www.threads.net"})
 POST_PATH_PATTERN = re.compile(r"^/(?:@[A-Za-z0-9._]+/)?post/([A-Za-z0-9_-]+)/?$")
 
@@ -113,16 +115,31 @@ def raise_for_response(status_code: int, body: str) -> None:
         raise ThreadsWebActionFailed("Threads answered status fail")
     raise_for_signal(status_code, body)
     if status_code == 429:
-        raise ThreadsWebActionFailed("Threads rate limited the request (HTTP 429)")
+        raise ThreadsWebActionFailed("Threads rate limited the request (HTTP 429)", reasons.RATE_LIMITED)
     raise ThreadsWebActionFailed(f"Threads answered HTTP {status_code}")
 
 
 def raise_for_signal(status_code: int, signal: str) -> None:
     lowered = signal.lower()
     if any(marker in lowered for marker in ACCOUNT_BLOCK_MARKERS):
-        raise ThreadsWebAccountBlocked(f"Threads blocked the account (HTTP {status_code})")
+        if "feedback_required" in lowered:
+            reason = reasons.FEEDBACK_REQUIRED
+        elif "suspended" in lowered:
+            reason = reasons.SUSPENDED
+        else:
+            reason = reasons.CHECKPOINT
+        raise ThreadsWebAccountBlocked(f"Threads blocked the account (HTTP {status_code})", reason)
     if status_code in (401, 403) or "login_required" in lowered:
         raise ThreadsWebSessionRejected(f"Threads rejected the saved session (HTTP {status_code})")
+
+
+def blocked_page_reason(path: str, html: str) -> str:
+    text = html.lower().replace("\u2019", "'").replace("’", "'")
+    if reasons.ACCOUNT_CHALLENGE_PAGE_MARKER in html or any(label in text for label in reasons.HUMAN_VERIFICATION_LABELS):
+        return reasons.HUMAN_VERIFICATION_REQUIRED
+    if path.startswith("/accounts/suspended") or any(label in text for label in reasons.SUSPENDED_LABELS):
+        return reasons.SUSPENDED
+    return reasons.CHECKPOINT
 
 
 def ignore_step(step: str) -> None:
@@ -298,6 +315,21 @@ class ThreadsWebClient:
             logger.info("threads_web reply done transferred_bytes=%s", transferred_bytes[0])
             return ThreadsWebResult(output=f"{THREADS_WEB_BASE_URL}/@{username}/post/{code}", transferred_bytes=transferred_bytes[0])
 
+    async def account_status(self, cookies: list, proxy: str) -> str:
+        async with self._open_session(cookies, proxy) as session:
+            try:
+                response = await session.get(f"{THREADS_WEB_BASE_URL}/", headers={"Accept-Language": THREADS_WEB_LANGUAGE})
+            except RequestException as error:
+                raise ThreadsWebActionFailed(f"home page request failed: {type(error).__name__}", reasons.NETWORK) from error
+        final_path = urlparse(str(getattr(response, "url", "") or "")).path
+        if final_path.startswith(APPROVAL_PAGE_PATH):
+            return reasons.APPROVAL_REQUIRED
+        if any(final_path.startswith(blocked) for blocked in BLOCKED_PAGE_PATHS):
+            return blocked_page_reason(final_path, response.text)
+        if any(marker in response.text for marker in LOGGED_OUT_PAGE_MARKERS) or final_path.startswith("/login"):
+            return reasons.SESSION_EXPIRED
+        return reasons.ACTIVE
+
     def _open_session(self, cookies: list, proxy: str) -> AsyncSession:
         session = self.session_factory(impersonate=self.impersonate, proxy=proxy or None, timeout=self.timeout_seconds)
         for cookie in cookies:
@@ -311,11 +343,11 @@ class ThreadsWebClient:
         try:
             response = await session.get(post_url, headers={"Accept-Language": THREADS_WEB_LANGUAGE})
         except RequestException as error:
-            raise ThreadsWebActionFailed(f"post page request failed: {type(error).__name__}") from error
+            raise ThreadsWebActionFailed(f"post page request failed: {type(error).__name__}", reasons.NETWORK) from error
         transferred_bytes[0] += len(response.content)
         final_path = urlparse(str(getattr(response, "url", "") or "")).path
         if any(final_path.startswith(blocked) for blocked in BLOCKED_PAGE_PATHS):
-            raise ThreadsWebAccountBlocked(f"post page redirected to {final_path.split('?')[0]}")
+            raise ThreadsWebAccountBlocked(f"post page redirected to {final_path.split('?')[0]}", blocked_page_reason(final_path, response.text))
         raise_for_response(response.status_code, "")
         return parse_post_page(response.text)
 
@@ -356,7 +388,7 @@ class ThreadsWebClient:
         try:
             response = await session.post(url, data=form, headers=headers)
         except RequestException as error:
-            raise ThreadsWebActionFailed(f"action request failed: {type(error).__name__}") from error
+            raise ThreadsWebActionFailed(f"action request failed: {type(error).__name__}", reasons.NETWORK) from error
         transferred_bytes[0] += len(response.content)
         raise_for_response(response.status_code, response.text)
         return response.text
