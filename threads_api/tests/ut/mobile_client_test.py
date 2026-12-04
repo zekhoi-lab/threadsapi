@@ -154,6 +154,16 @@ async def test_login_maps_instagrapi_errors(login_error, expected_error):
         await client.login("threads_user", "secret", "", "")
 
 
+@pytest.mark.asyncio
+async def test_login_reports_a_caa_fallback_as_an_account_block():
+    error = ClientNeedsUpgradeError("old version")
+    error.caa_initial_outcome = {"result": {"layout": "CAA_LOGIN_FALLBACK:fallback_triggered CAA_LOGIN_FORM:account_list"}}
+    client = make_client(FakeInstagrapi(login_error=error))
+
+    with pytest.raises(ThreadsMobileAccountBlocked):
+        await client.login("threads_user", "secret", "", "")
+
+
 def test_load_session_keeps_the_barcelona_user_agent():
     fake = FakeInstagrapi()
     client = make_client(fake)
