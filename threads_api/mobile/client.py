@@ -63,6 +63,7 @@ SESSION_ERRORS = (LoginRequired, ClientLoginRequired)
 THROTTLE_ERRORS = (PleaseWaitFewMinutes, RateLimitError, ClientThrottledError)
 CAA_FALLBACK_MARKER = "CAA_LOGIN_FALLBACK:"
 NETWORK_ERRORS = (ClientConnectionError, ClientRequestTimeout, ClientIncompleteReadError)
+ACTION_REFUSED_MARKERS = ("you cannot like", "you can't like", "cannot repost", "can't repost", "anda tidak dapat")
 
 
 def block_reason(error: Exception) -> str:
@@ -353,6 +354,8 @@ class ThreadsMobileClient:
         except THROTTLE_ERRORS as error:
             raise ThreadsMobileActionFailed(f"Threads rate limited the request: {type(error).__name__}", reasons.RATE_LIMITED) from error
         except ClientError as error:
+            if any(marker in str(error).lower() for marker in ACTION_REFUSED_MARKERS):
+                raise ThreadsMobileAccountBlocked(f"Threads refused the action for this account: {error}", reasons.ACTION_REFUSED) from error
             raise ThreadsMobileActionFailed(f"Threads request failed: {type(error).__name__}", client_error_reason(error)) from error
 
     async def _pause(self, bounds: tuple) -> None:

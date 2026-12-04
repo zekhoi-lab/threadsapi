@@ -14,6 +14,7 @@ from instagrapi.exceptions import (
     LoginRequired,
     PleaseWaitFewMinutes,
     TwoFactorRequired,
+    UnknownError,
     UserNotFound,
 )
 
@@ -247,6 +248,17 @@ async def test_like_fails_when_the_read_back_is_not_liked():
 
     with pytest.raises(ThreadsMobileActionFailed):
         await make_client(fake).like(POST_URL)
+
+
+@pytest.mark.asyncio
+async def test_like_refused_by_threads_is_an_account_block_without_retry():
+    fake = FakeInstagrapi([thread_with({"has_liked": False}), UnknownError("Sorry, you cannot like this media")])
+
+    with pytest.raises(ThreadsMobileAccountBlocked) as error_info:
+        await make_client(fake).like(POST_URL)
+
+    assert error_info.value.reason == "action_refused"
+    assert len(fake.requests) == 2
 
 
 @pytest.mark.asyncio

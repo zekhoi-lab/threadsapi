@@ -9,6 +9,7 @@ RATE_LIMITED = "rate_limited"
 SESSION_EXPIRED = "session_expired"
 NETWORK = "network"
 ACTION_FAILED = "action_failed"
+ACTION_REFUSED = "action_refused"
 ACTIVE = "active"
 
 ACCOUNT_CHALLENGE_PAGE_MARKER = "BarcelonaUFACRoot"
