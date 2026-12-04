@@ -81,12 +81,13 @@ class ThreadsInstagrapiClient(Client):
         self._configure_private_session_retry()
 
     def private_request(self, endpoint, *args, **kwargs):
+        previous_inside = getattr(self, "inside_private_request", False)
         self.sends_in_request = 0
         self.inside_private_request = True
         try:
             return super().private_request(endpoint, *args, **kwargs)
         finally:
-            self.inside_private_request = False
+            self.inside_private_request = previous_inside
 
     def _send_private_request(self, endpoint, data=None, *args, **kwargs):
         if not getattr(self, "inside_private_request", False):
