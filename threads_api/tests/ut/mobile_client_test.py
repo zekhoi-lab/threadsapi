@@ -283,6 +283,25 @@ async def test_actions_reject_non_post_urls_before_any_request():
     assert fake.requests == []
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "share_info, expected_error",
+    [({"is_reposted_by_viewer": True, "can_repost": True}, None), ({"is_reposted_by_viewer": False, "can_repost": False}, ThreadsMobileActionFailed)],
+)
+async def test_repost_never_sends_for_an_already_reposted_or_locked_post(share_info, expected_error):
+    fake = FakeInstagrapi([thread_with({"text_post_app_info": {"share_info": share_info}})])
+    client = make_client(fake)
+
+    if expected_error:
+        with pytest.raises(expected_error):
+            await client.repost(POST_URL)
+    else:
+        result = await client.repost(POST_URL)
+        assert result.detail == {"already_reposted": True}
+
+    assert [request[0] for request in fake.requests] == [f"text_feed/{MEDIA_ID}/replies/"]
+
 def test_instagrapi_client_blocks_automatic_post_resends(monkeypatch):
     sent = []
 
@@ -304,3 +323,20 @@ def test_instagrapi_client_blocks_automatic_post_resends(monkeypatch):
 
     assert sent == [("text_feed/1/replies/", None), ("text_feed/1/replies/", None), ("media/configure_text_only_post/", {"caption": "x"})]
     assert client.with_challenge_flow is False and client.session_retry_total == 0
+
+
+def test_instagrapi_client_allows_a_direct_send_after_a_finished_request(monkeypatch):
+    sent = []
+
+    def fake_send(self, endpoint, data=None, *args, **kwargs):
+        sent.append(endpoint)
+        return {}
+
+    monkeypatch.setattr(Client, "_send_private_request", fake_send)
+    monkeypatch.setattr(Client, "private_request", lambda self, endpoint, data=None, **kwargs: self._send_private_request(endpoint, data=data))
+    client = ThreadsInstagrapiClient()
+
+    client.private_request("bloks/apps/com.bloks.www.caa.login.process_client_data_and_redirect/", data={"step": "1"})
+    client._send_private_request("launcher/sync/", {"id": "uuid", "server_config_retrieval": "1"})
+
+    assert sent == ["bloks/apps/com.bloks.www.caa.login.process_client_data_and_redirect/", "launcher/sync/"]

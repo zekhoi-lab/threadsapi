@@ -82,9 +82,15 @@ class ThreadsInstagrapiClient(Client):
 
     def private_request(self, endpoint, *args, **kwargs):
         self.sends_in_request = 0
-        return super().private_request(endpoint, *args, **kwargs)
+        self.inside_private_request = True
+        try:
+            return super().private_request(endpoint, *args, **kwargs)
+        finally:
+            self.inside_private_request = False
 
     def _send_private_request(self, endpoint, data=None, *args, **kwargs):
+        if not getattr(self, "inside_private_request", False):
+            self.sends_in_request = 0
         self.sends_in_request = getattr(self, "sends_in_request", 0) + 1
         if self.sends_in_request > 1 and data is not None:
             raise ClientError(f"blocked automatic resend of POST {endpoint}")
@@ -225,7 +231,12 @@ class ThreadsMobileClient:
     async def repost(self, post_url: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
         on_step = on_step or ignore_step
         on_step("view_post")
-        await self.post_state(post_url)
+        post = await self.post_state(post_url)
+        share_info = (post.get("text_post_app_info") or {}).get("share_info") or {}
+        if share_info.get("is_reposted_by_viewer") is True:
+            return ThreadsMobileResult(output=True, detail={"already_reposted": True})
+        if share_info.get("can_repost") is False:
+            raise ThreadsMobileActionFailed("Threads does not allow reposting this post")
         await self._pause(VIEW_PAUSE_SECONDS)
         on_step("send_repost")
         result = await self._request("repost/create_repost/", {**self._base_data(), "media_id": self._media_id(post_url)})
