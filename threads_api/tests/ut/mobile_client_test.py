@@ -17,6 +17,7 @@ from instagrapi.exceptions import (
 )
 
 from threads_api.mobile import (
+    ANDROID_DEVICES,
     THREADS_APP_ID,
     ThreadsInstagrapiClient,
     ThreadsMobileAccountBlocked,
@@ -24,6 +25,7 @@ from threads_api.mobile import (
     ThreadsMobileClient,
     ThreadsMobileLoginFailed,
     ThreadsMobileSessionRejected,
+    device_for_username,
 )
 
 POST_URL = "https://www.threads.com/@author/post/B1LbfVPlwIA"
@@ -129,7 +131,9 @@ async def test_login_uses_the_threads_app_identity_and_returns_the_settings():
 
     assert settings["authorization_data"] == {"sessionid": "s"}
     assert fake.app_id == THREADS_APP_ID
-    assert fake.user_agent.startswith("Barcelona 458.0.0.0.109 Android (34/14;")
+    device = device_for_username("threads_user")
+    assert fake.user_agent.startswith(f"Barcelona 458.0.0.0.109 Android ({device['android_version']}/{device['android_release']};")
+    assert f"; {device['model']}; {device['device']};" in fake.user_agent
     assert fake.user_agent.endswith("id_ID; 512807025)")
     assert fake.device_settings["bloks_versioning_id"].startswith("65a59e2c")
     assert (fake.proxy, fake.login_code) == ("http://proxy.example:5000", "123456")
@@ -152,6 +156,27 @@ async def test_login_maps_instagrapi_errors(login_error, expected_error):
 
     with pytest.raises(expected_error):
         await client.login("threads_user", "secret", "", "")
+
+
+def test_device_for_username_is_stable_per_account_and_varies_across_accounts():
+    usernames = [f"research_account_{number}" for number in range(40)]
+
+    assert device_for_username("Threads_User") == device_for_username("threads_user")
+    assert all(device_for_username(name) in ANDROID_DEVICES for name in usernames)
+    assert len({device_for_username(name)["model"] for name in usernames}) >= 8
+
+
+@pytest.mark.asyncio
+async def test_login_keeps_the_device_of_a_saved_session():
+    saved_device = {**DEVICE, "model": "Saved Phone", "device": "saved"}
+    fake = FakeInstagrapi()
+    client = make_client(fake)
+    client.load_session({"device_settings": saved_device}, "")
+
+    await client.login("threads_user", "secret", "", "")
+
+    assert fake.device_settings["model"] == "Saved Phone"
+    assert "; Saved Phone; saved;" in fake.user_agent
 
 
 @pytest.mark.asyncio
