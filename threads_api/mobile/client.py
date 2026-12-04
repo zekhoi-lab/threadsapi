@@ -23,6 +23,7 @@ from instagrapi.exceptions import (
     RateLimitError,
     SentryBlock,
     TwoFactorRequired,
+    UserNotFound,
 )
 
 from threads_api.mobile.errors import (
@@ -52,7 +53,7 @@ REPLY_THINK_PAUSE_SECONDS = (6.0, 12.0)
 TYPING_SECONDS_PER_CHARACTER = (0.12, 0.25)
 TYPING_PAUSE_LIMIT_SECONDS = 40.0
 ACCOUNT_BLOCK_ERRORS = (ChallengeRequired, FeedbackRequired, AccountSuspended, SentryBlock)
-LOGIN_CREDENTIAL_ERRORS = (BadPassword, BadCredentials, TwoFactorRequired)
+LOGIN_CREDENTIAL_ERRORS = (BadPassword, BadCredentials, TwoFactorRequired, UserNotFound)
 SESSION_ERRORS = (LoginRequired, ClientLoginRequired)
 THROTTLE_ERRORS = (PleaseWaitFewMinutes, RateLimitError, ClientThrottledError)
 
@@ -156,7 +157,7 @@ class ThreadsMobileClient:
         except ACCOUNT_BLOCK_ERRORS as error:
             raise ThreadsMobileAccountBlocked(f"Threads blocked the login: {type(error).__name__}") from error
         except ClientError as error:
-            raise ThreadsMobileLoginFailed(f"Threads login failed: {type(error).__name__}") from error
+            raise ThreadsMobileActionFailed(f"Threads login failed: {type(error).__name__}") from error
         if not self.client.authorization:
             raise ThreadsMobileLoginFailed("Threads login returned no bearer token")
         logger.info("threads_mobile login done")
