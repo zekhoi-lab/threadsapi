@@ -122,6 +122,9 @@ class ThreadsInstagrapiClient(Client):
             raise ClientError(f"blocked automatic resend of POST {endpoint}")
         return super()._send_private_request(endpoint, data, *args, **kwargs)
 
+    def account_info(self) -> dict:
+        return self.private_request("accounts/current_user/?edit=true")["user"]
+
     def login_flow(self) -> bool:
         try:
             self.private_request("feed/text_post_app_timeline/", data=dict(TIMELINE_DATA))
