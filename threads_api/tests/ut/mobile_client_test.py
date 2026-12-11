@@ -281,7 +281,7 @@ async def test_reply_and_quote_send_a_text_post_linked_to_the_target_and_return_
 async def test_quote_fails_without_a_post_code():
     fake = FakeInstagrapi([thread_with({}), {"status": "fail"}])
 
-    with pytest.raises(ThreadsMobileActionFailed):
+    with pytest.raises(ThreadsMobileActionFailed, match="quote response has no post code"):
         await make_client(fake).quote(POST_URL, "Mantap!")
 
 

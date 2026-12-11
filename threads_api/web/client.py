@@ -32,6 +32,7 @@ REPOST_DOC_ID = "29581270998169101"
 REPOST_FRIENDLY_NAME = "useTHCreateRepostMutation"
 REPOST_MENU_DOC_ID = "40373937008888182"
 REPOST_MENU_FRIENDLY_NAME = "BarcelonaRepostMenuPopoverQuery"
+REPLY_ENTRY_POINT = "create_reply"
 QUOTE_ENTRY_POINT = "create_quote"
 POST_CONTAINER_MODULE = "ig_text_post_permalink"
 POST_PAGE_NAV_CHAIN = "BarcelonaPostColumnPage:ig_text_post_permalink:1:via_cold_start"
@@ -250,7 +251,7 @@ class ThreadsWebClient:
     ) -> ThreadsWebResult:
         target_id = media_id_from_post_url(post_url)
         return await self._publish_text_post(
-            "reply", cookies, proxy, username, post_url, text, {"entry_point": "create_reply", "reply_id": target_id}, on_step
+            "reply", cookies, proxy, username, post_url, text, {"entry_point": REPLY_ENTRY_POINT, "reply_id": target_id}, on_step
         )
 
     async def quote(

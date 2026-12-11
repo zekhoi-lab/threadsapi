@@ -4,7 +4,6 @@ import pytest
 
 from threads_api.web import (
     LIKE_DOC_ID,
-    QUOTE_ENTRY_POINT,
     REPOST_DOC_ID,
     REPOST_MENU_DOC_ID,
     ThreadsWebAccountBlocked,
@@ -203,7 +202,7 @@ async def test_repost_fails_when_threads_does_not_confirm_or_allow_it(responses)
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "action, expected_reply_id, expected_quoted_post_id, expected_entry_point",
-    [("reply", "2110901750722920960", None, "create_reply"), ("quote", None, "2110901750722920960", QUOTE_ENTRY_POINT)],
+    [("reply", "2110901750722920960", None, "create_reply"), ("quote", None, "2110901750722920960", "create_quote")],
 )
 async def test_reply_and_quote_post_a_text_post_linked_to_the_target_and_return_its_url(
     action, expected_reply_id, expected_quoted_post_id, expected_entry_point
