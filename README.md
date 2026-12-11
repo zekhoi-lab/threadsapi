@@ -51,7 +51,7 @@ Table of content:
 
 # Mobile client (Threads app API)
 
-`threads_api.mobile.ThreadsMobileClient` logs in as the Threads Android app and likes, replies, reposts and follows through `i.instagram.com/api/v1`. Install with `pip install "threads-api[mobile]"` (instagrapi >= 3.2.22: bloks login and the curl_cffi transport).
+`threads_api.mobile.ThreadsMobileClient` logs in as the Threads Android app and likes, replies, quotes, reposts and follows through `i.instagram.com/api/v1`. Install with `pip install "threads-api[mobile]"` (instagrapi >= 3.2.22: bloks login and the curl_cffi transport).
 
 - **Identity:** the Threads app 458.0.0.0.109 (version code `512807025`, its bloks versioning id), app id `3419628305025917`, and a `Barcelona …` user-agent built from the device. Locale `id_ID`, country `ID`, UTC+7 by default.
 - **Login:** instagrapi's bloks CAA login with TOTP. The post-login routine is a Threads cold start instead of Instagram's reels tray, which the Threads app answers with 404.
@@ -59,6 +59,7 @@ Table of content:
 - **Actions** read the post (`text_feed/<id>/replies/`) first and pause like a person:
   - `like(url)`: skips an already liked post and checks `has_liked` after;
   - `reply(url, text)`: returns the reply URL;
+  - `quote(url, text)`: posts a quote of the post and returns the new post URL;
   - `repost(url)`;
   - `follow(username)`.
 - **Errors** (`threads_api.mobile.errors`):
@@ -81,13 +82,14 @@ print(reply.output)
 
 # Web client (no browser)
 
-`threads_api.web.ThreadsWebClient` likes and replies to Threads posts through the threads.com web API, without a browser. It is separate from the mobile `ThreadsAPI` client below and needs only `curl_cffi`. The mobile client's dependencies are in the `mobile` extra: `pip install "threads-api[mobile]"`.
+`threads_api.web.ThreadsWebClient` likes, replies to and quotes Threads posts through the threads.com web API, without a browser. It is separate from the mobile `ThreadsAPI` client below and needs only `curl_cffi`. The mobile client's dependencies are in the `mobile` extra: `pip install "threads-api[mobile]"`.
 
 - **Session:** the cookies of a logged-in threads.com browser session (Playwright `context.cookies()` format: `name`, `value`, `domain`). The client does not log in.
 - **Transport:** `curl_cffi` impersonating Firefox (`impersonate="firefox133"`), through the proxy you pass. Use the same proxy the session logged in with.
-- **Human pacing:** it opens the post page first (for the `fb_dtsg` / `lsd` tokens), then waits a random pause before acting. A reply also waits for a typing time that grows with the text length (capped at 40 s).
+- **Human pacing:** it opens the post page first (for the `fb_dtsg` / `lsd` tokens), then waits a random pause before acting. A reply or quote also waits for a typing time that grows with the text length (capped at 40 s).
 - **Like:** GraphQL `useTHLikeMutationLikeMutation`. Succeeds only when the response says `has_liked: true`. The persisted query id changes when Threads deploys; pass the new one with `ThreadsWebClient(like_doc_id=...)`.
 - **Reply:** `POST /api/v1/media/configure_text_only_post/` with `reply_id`. Returns the new post URL.
+- **Quote:** the same endpoint with `quoted_post_id` and `entry_point=create_quote` (`quote(cookies, proxy, username, url, text)`). Returns the new post URL.
 - **Errors** (`threads_api.web.errors`):
   - `ThreadsWebSessionRejected`: logged out or expired cookies.
   - `ThreadsWebAccountBlocked`: checkpoint, challenge or action block.

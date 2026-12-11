@@ -32,6 +32,7 @@ REPOST_DOC_ID = "29581270998169101"
 REPOST_FRIENDLY_NAME = "useTHCreateRepostMutation"
 REPOST_MENU_DOC_ID = "40373937008888182"
 REPOST_MENU_FRIENDLY_NAME = "BarcelonaRepostMenuPopoverQuery"
+QUOTE_ENTRY_POINT = "create_quote"
 POST_CONTAINER_MODULE = "ig_text_post_permalink"
 POST_PAGE_NAV_CHAIN = "BarcelonaPostColumnPage:ig_text_post_permalink:1:via_cold_start"
 VIEW_PAUSE_SECONDS = (4.0, 9.0)
@@ -247,20 +248,49 @@ class ThreadsWebClient:
         text: str,
         on_step: Optional[Callable[[str], None]] = None,
     ) -> ThreadsWebResult:
+        target_id = media_id_from_post_url(post_url)
+        return await self._publish_text_post(
+            "reply", cookies, proxy, username, post_url, text, {"entry_point": "create_reply", "reply_id": target_id}, on_step
+        )
+
+    async def quote(
+        self,
+        cookies: list,
+        proxy: str,
+        username: str,
+        post_url: str,
+        text: str,
+        on_step: Optional[Callable[[str], None]] = None,
+    ) -> ThreadsWebResult:
+        target_id = media_id_from_post_url(post_url)
+        return await self._publish_text_post(
+            "quote", cookies, proxy, username, post_url, text, {"entry_point": QUOTE_ENTRY_POINT, "quoted_post_id": target_id}, on_step
+        )
+
+    async def _publish_text_post(
+        self,
+        action: str,
+        cookies: list,
+        proxy: str,
+        username: str,
+        post_url: str,
+        text: str,
+        target: dict,
+        on_step: Optional[Callable[[str], None]],
+    ) -> ThreadsWebResult:
         on_step = on_step or ignore_step
-        reply_id = media_id_from_post_url(post_url)
         async with self._open_session(cookies, proxy) as session:
             transferred_bytes = [0]
             page = await self._view_post(session, post_url, transferred_bytes, on_step)
             await self._pause(REPLY_THINK_PAUSE_SECONDS)
-            on_step("type_reply")
+            on_step(f"type_{action}")
             await self.sleep(min(len(text) * random.uniform(*TYPING_SECONDS_PER_CHARACTER), TYPING_PAUSE_LIMIT_SECONDS))
-            on_step("send_reply")
+            on_step(f"send_{action}")
             session_id = web_session_id()
             text_post_app_info = {
                 "community_flair_id": None,
                 "composer_session_id": str(uuid.uuid4()),
-                "entry_point": "create_reply",
+                "entry_point": target["entry_point"],
                 "excluded_inline_media_ids": "[]",
                 "fediverse_composer_enabled": True,
                 "is_genai_invocation_post": False,
@@ -268,9 +298,9 @@ class ThreadsWebClient:
                 "is_spoiler_media": False,
                 "link_attachment_url": None,
                 "link_preview_default_render_style": None,
-                "quoted_post_id": None,
+                "quoted_post_id": target.get("quoted_post_id"),
                 "reply_control": 0,
-                "reply_id": reply_id,
+                "reply_id": target.get("reply_id"),
                 "self_thread_context_id": str(uuid.uuid4()),
                 "snippet_attachment": None,
                 "special_effects_enabled_str": None,
@@ -302,17 +332,17 @@ class ThreadsWebClient:
             body = await self._post(
                 session, f"{THREADS_WEB_BASE_URL}/api/v1/media/configure_text_only_post/", form, headers, transferred_bytes
             )
-            on_step("verify_reply")
+            on_step(f"verify_{action}")
             try:
                 response = json.loads(body)
             except ValueError as error:
-                raise ThreadsWebActionFailed("reply response is not JSON") from error
+                raise ThreadsWebActionFailed(f"{action} response is not JSON") from error
             if not isinstance(response, dict):
-                raise ThreadsWebActionFailed("reply response is not a JSON object")
+                raise ThreadsWebActionFailed(f"{action} response is not a JSON object")
             code = (response.get("media") or {}).get("code")
             if response.get("status") != "ok" or not code:
-                raise ThreadsWebActionFailed(f"reply response has no post code (status {response.get('status')!r})")
-            logger.info("threads_web reply done transferred_bytes=%s", transferred_bytes[0])
+                raise ThreadsWebActionFailed(f"{action} response has no post code (status {response.get('status')!r})")
+            logger.info("threads_web %s done transferred_bytes=%s", action, transferred_bytes[0])
             return ThreadsWebResult(output=f"{THREADS_WEB_BASE_URL}/@{username}/post/{code}", transferred_bytes=transferred_bytes[0])
 
     async def account_status(self, cookies: list, proxy: str) -> str:

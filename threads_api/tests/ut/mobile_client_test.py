@@ -262,16 +262,27 @@ async def test_like_refused_by_threads_is_an_account_block_without_retry():
 
 
 @pytest.mark.asyncio
-async def test_reply_sends_the_reply_post_and_returns_its_url():
+@pytest.mark.parametrize("action, target_key, other_key", [("reply", "reply_id", "quoted_post_id"), ("quote", "quoted_post_id", "reply_id")])
+async def test_reply_and_quote_send_a_text_post_linked_to_the_target_and_return_its_url(action, target_key, other_key):
     fake = FakeInstagrapi([thread_with({}), {"status": "ok", "media": {"code": "DgSBDnqkgbV", "user": {"username": "threads_user"}}}])
 
-    result = await make_client(fake).reply(POST_URL, "Mantap!")
+    result = await getattr(make_client(fake), action)(POST_URL, "Mantap!")
 
     endpoint, data = fake.requests[1]
+    app_info = json.loads(data["text_post_app_info"])
     assert result.output == "https://www.threads.com/@threads_user/post/DgSBDnqkgbV"
     assert endpoint == "media/configure_text_only_post/"
-    assert json.loads(data["text_post_app_info"])["reply_id"] == MEDIA_ID
+    assert app_info[target_key] == MEDIA_ID
+    assert other_key not in app_info
     assert (data["caption"], data["publish_mode"]) == ("Mantap!", "text_post")
+
+
+@pytest.mark.asyncio
+async def test_quote_fails_without_a_post_code():
+    fake = FakeInstagrapi([thread_with({}), {"status": "fail"}])
+
+    with pytest.raises(ThreadsMobileActionFailed):
+        await make_client(fake).quote(POST_URL, "Mantap!")
 
 
 @pytest.mark.asyncio
