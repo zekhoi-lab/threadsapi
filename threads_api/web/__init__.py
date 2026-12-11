@@ -1,5 +1,7 @@
 from threads_api.web.client import (
     LIKE_DOC_ID,
+    QUOTE_ENTRY_POINT,
+    REPLY_ENTRY_POINT,
     REPOST_DOC_ID,
     REPOST_MENU_DOC_ID,
     ThreadsWebClient,
@@ -19,6 +21,8 @@ from threads_api.web.errors import (
 
 __all__ = [
     "LIKE_DOC_ID",
+    "QUOTE_ENTRY_POINT",
+    "REPLY_ENTRY_POINT",
     "REPOST_DOC_ID",
     "REPOST_MENU_DOC_ID",
     "ThreadsWebAccountBlocked",

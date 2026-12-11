@@ -276,16 +276,24 @@ class ThreadsMobileClient:
         return ThreadsMobileResult(output=True, detail={"like_count": after.get("like_count")})
 
     async def reply(self, post_url: str, text: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
+        return await self._publish_text_post("reply", post_url, text, {"reply_control": 0, "reply_id": self._media_id(post_url)}, on_step)
+
+    async def quote(self, post_url: str, text: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
+        return await self._publish_text_post("quote", post_url, text, {"reply_control": 0, "quoted_post_id": self._media_id(post_url)}, on_step)
+
+    async def _publish_text_post(
+        self, action: str, post_url: str, text: str, text_post_app_info: dict, on_step: Optional[Callable[[str], None]]
+    ) -> ThreadsMobileResult:
         on_step = on_step or ignore_step
         on_step("view_post")
         await self.post_state(post_url)
         await self._pause(REPLY_THINK_PAUSE_SECONDS)
-        on_step("type_reply")
+        on_step(f"type_{action}")
         await self.sleep(min(len(text) * random.uniform(*TYPING_SECONDS_PER_CHARACTER), TYPING_PAUSE_LIMIT_SECONDS))
-        on_step("send_reply")
+        on_step(f"send_{action}")
         data = {
             **self._base_data(),
-            "text_post_app_info": json.dumps({"reply_control": 0, "reply_id": self._media_id(post_url)}),
+            "text_post_app_info": json.dumps(text_post_app_info),
             "timezone_offset": str(self.client.timezone_offset),
             "source_type": "4",
             "device_id": self.client.android_device_id,
@@ -295,11 +303,11 @@ class ThreadsMobileClient:
             "publish_mode": "text_post",
         }
         result = await self._request("media/configure_text_only_post/", data)
-        on_step("verify_reply")
+        on_step(f"verify_{action}")
         media = result.get("media") or {}
         code = media.get("code")
         if result.get("status") != "ok" or not code:
-            raise ThreadsMobileActionFailed("reply response has no post code")
+            raise ThreadsMobileActionFailed(f"{action} response has no post code")
         username = (media.get("user") or {}).get("username") or self.client.username
         return ThreadsMobileResult(output=f"{THREADS_WEB_BASE_URL}/@{username}/post/{code}", detail={"code": code})
 

@@ -200,16 +200,27 @@ async def test_repost_fails_when_threads_does_not_confirm_or_allow_it(responses)
 
 
 @pytest.mark.asyncio
-async def test_reply_posts_the_reply_and_returns_its_url():
+@pytest.mark.parametrize(
+    "action, expected_reply_id, expected_quoted_post_id, expected_entry_point",
+    [("reply", "2110901750722920960", None, "create_reply"), ("quote", None, "2110901750722920960", "create_quote")],
+)
+async def test_reply_and_quote_post_a_text_post_linked_to_the_target_and_return_its_url(
+    action, expected_reply_id, expected_quoted_post_id, expected_entry_point
+):
     client, session = make_client(FakeResponse(200, '{"status":"ok","media":{"code":"DgR2fuXH4vr"}}'))
 
-    result = await client.reply(COOKIES, "", "threads_user", POST_URL, "Mantap!")
+    result = await getattr(client, action)(COOKIES, "", "threads_user", POST_URL, "Mantap!")
 
     url, form, headers = session.posts[0]
     app_info = json.loads(form["text_post_app_info"])
     assert result.output == "https://www.threads.com/@threads_user/post/DgR2fuXH4vr"
     assert url == "https://www.threads.com/api/v1/media/configure_text_only_post/"
-    assert (form["caption"], app_info["reply_id"], app_info["entry_point"]) == ("Mantap!", "2110901750722920960", "create_reply")
+    assert (form["caption"], app_info["reply_id"], app_info["quoted_post_id"], app_info["entry_point"]) == (
+        "Mantap!",
+        expected_reply_id,
+        expected_quoted_post_id,
+        expected_entry_point,
+    )
     assert headers["X-Instagram-AJAX"] == "1056469258"
 
 
