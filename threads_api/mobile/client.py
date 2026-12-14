@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from instagrapi.exceptions import (
     BadPassword,
     ChallengeRequired,
     ClientError,
+    ClientGraphqlError,
     ClientLoginRequired,
     ClientThrottledError,
     FeedbackRequired,
@@ -58,10 +60,13 @@ REPLY_THINK_PAUSE_SECONDS = (6.0, 12.0)
 TYPING_SECONDS_PER_CHARACTER = (0.12, 0.25)
 TYPING_PAUSE_LIMIT_SECONDS = 40.0
 ACCOUNT_BLOCK_ERRORS = (ChallengeRequired, FeedbackRequired, AccountSuspended, SentryBlock)
-LOGIN_CREDENTIAL_ERRORS = (BadPassword, BadCredentials, TwoFactorRequired, UserNotFound)
+LOGIN_CREDENTIAL_ERRORS = (BadPassword, BadCredentials, UserNotFound)
 SESSION_ERRORS = (LoginRequired, ClientLoginRequired)
 THROTTLE_ERRORS = (PleaseWaitFewMinutes, RateLimitError, ClientThrottledError)
 CAA_FALLBACK_MARKER = "CAA_LOGIN_FALLBACK:"
+CAA_FALLBACK_PATTERN = re.compile(r"CAA_LOGIN_FALLBACK:([A-Za-z0-9_]+)")
+USDID_REGISTRATION_PATH = "usdid_registration"
+TWO_FACTOR_NO_LOGIN_PAYLOAD = "did not include an embedded login payload"
 NETWORK_ERRORS = (ClientConnectionError, ClientRequestTimeout, ClientIncompleteReadError)
 ACTION_REFUSED_MARKERS = ("you cannot like", "you can't like", "cannot repost", "can't repost", "anda tidak dapat")
 
@@ -72,6 +77,18 @@ def block_reason(error: Exception) -> str:
     if isinstance(error, FeedbackRequired):
         return reasons.FEEDBACK_REQUIRED
     return reasons.CHECKPOINT
+
+
+def caa_fallback_kind(error: Exception) -> Optional[str]:
+    outcome = json.dumps(getattr(error, "caa_initial_outcome", None) or {}, default=str)
+    if CAA_FALLBACK_MARKER not in outcome:
+        return None
+    match = CAA_FALLBACK_PATTERN.search(outcome)
+    return match.group(1) if match else "unknown"
+
+
+def is_usdid_registration_failure(error: Exception) -> bool:
+    return isinstance(error, ClientGraphqlError) and USDID_REGISTRATION_PATH in str(error)
 
 
 def client_error_reason(error: Exception) -> str:
@@ -218,16 +235,32 @@ class ThreadsMobileClient:
         try:
             async with self.lock:
                 await asyncio.to_thread(self.client.login, username, password, verification_code=code)
+        except TwoFactorRequired as error:
+            if TWO_FACTOR_NO_LOGIN_PAYLOAD in str(error):
+                raise ThreadsMobileActionFailed(
+                    "Threads accepted the two-factor code but returned no login session", reasons.ACTION_FAILED
+                ) from error
+            raise ThreadsMobileLoginFailed(
+                f"Threads rejected the credentials or the two-factor code: {type(error).__name__}", reasons.TWO_FACTOR_FAILED
+            ) from error
         except LOGIN_CREDENTIAL_ERRORS as error:
-            reason = reasons.TWO_FACTOR_FAILED if isinstance(error, TwoFactorRequired) else reasons.WRONG_CREDENTIALS
-            raise ThreadsMobileLoginFailed(f"Threads rejected the credentials or the two-factor code: {type(error).__name__}", reason) from error
+            raise ThreadsMobileLoginFailed(
+                f"Threads rejected the credentials or the two-factor code: {type(error).__name__}", reasons.WRONG_CREDENTIALS
+            ) from error
         except ACCOUNT_BLOCK_ERRORS as error:
             raise ThreadsMobileAccountBlocked(f"Threads blocked the login: {type(error).__name__}", block_reason(error)) from error
         except ClientError as error:
-            if CAA_FALLBACK_MARKER in json.dumps(getattr(error, "caa_initial_outcome", None) or {}, default=str):
+            fallback_kind = caa_fallback_kind(error)
+            if fallback_kind:
                 raise ThreadsMobileAccountBlocked(
-                    "Threads did not accept this login: it asks for approval on another device or account recovery (CAA fallback)",
+                    "Threads did not accept this login: it asks for approval on another device or account recovery "
+                    f"(CAA fallback: {fallback_kind}; then {type(error).__name__})",
                     reasons.APPROVAL_REQUIRED,
+                ) from error
+            if is_usdid_registration_failure(error):
+                raise ThreadsMobileActionFailed(
+                    "Threads rejected the device registration (USDID) before checking the credentials",
+                    reasons.DEVICE_REGISTRATION_FAILED,
                 ) from error
             raise ThreadsMobileActionFailed(f"Threads login failed: {type(error).__name__}", client_error_reason(error)) from error
         if not self.client.authorization:
