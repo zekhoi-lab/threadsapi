@@ -424,3 +424,71 @@ def test_instagrapi_client_allows_a_direct_send_after_a_finished_request(monkeyp
     client._send_private_request("launcher/sync/", {"id": "uuid", "server_config_retrieval": "1"})
 
     assert sent == ["bloks/apps/com.bloks.www.caa.login.process_client_data_and_redirect/", "launcher/sync/"]
+
+
+class UsdidThenSuccessInstagrapi(FakeInstagrapi):
+    def __init__(self):
+        super().__init__()
+        self.login_attempts = 0
+        self.devices_used = []
+        self.usdid_regenerated = 0
+
+    def set_device(self, device, reset=False):
+        self.device_settings = dict(DEVICE)
+        self.device_settings.update(device)
+        if reset:
+            self.android_device_id = f"android-{self.usdid_regenerated}-reset"
+
+    def usdid_generate(self, force=False):
+        self.usdid_regenerated += 1
+        return "usdid-new"
+
+    def login(self, username, password, verification_code=""):
+        self.login_attempts += 1
+        self.devices_used.append(self.device_settings.get("model"))
+        if self.login_attempts == 1:
+            raise ClientGraphqlError("[{'summary': 'Pendaftaran USDID Gagal', 'path': ['usdid_registration']}]")
+        self.authorization = "Bearer IGT:2:token"
+        return True
+
+
+@pytest.mark.asyncio
+async def test_login_retries_once_with_a_fresh_identity_when_usdid_is_rejected():
+    fake = UsdidThenSuccessInstagrapi()
+    client = make_client(fake)
+
+    settings = await client.login("threads_user", "secret", "", "", retry_device_registration=True)
+
+    assert settings["authorization_data"] == {"sessionid": "s"}
+    assert fake.login_attempts == 2
+    assert fake.usdid_regenerated == 1
+    assert fake.android_device_id.endswith("reset")
+
+
+@pytest.mark.asyncio
+async def test_login_does_not_retry_usdid_by_default():
+    fake = UsdidThenSuccessInstagrapi()
+    client = make_client(fake)
+
+    with pytest.raises(ThreadsMobileActionFailed) as error_info:
+        await client.login("threads_user", "secret", "", "")
+
+    assert error_info.value.reason == "device_registration_failed"
+    assert fake.login_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_login_reports_device_registration_failed_when_the_retry_also_fails():
+    class AlwaysUsdid(UsdidThenSuccessInstagrapi):
+        def login(self, username, password, verification_code=""):
+            self.login_attempts += 1
+            raise ClientGraphqlError("[{'path': ['usdid_registration']}]")
+
+    fake = AlwaysUsdid()
+    client = make_client(fake)
+
+    with pytest.raises(ThreadsMobileActionFailed) as error_info:
+        await client.login("threads_user", "secret", "", "", retry_device_registration=True)
+
+    assert error_info.value.reason == "device_registration_failed"
+    assert fake.login_attempts == 2
