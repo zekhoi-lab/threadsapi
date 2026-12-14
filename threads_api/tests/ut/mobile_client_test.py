@@ -9,6 +9,7 @@ from instagrapi.exceptions import (
     ChallengeRequired,
     ClientConnectionError,
     ClientError,
+    ClientGraphqlError,
     ClientNeedsUpgradeError,
     FeedbackRequired,
     LoginRequired,
@@ -153,6 +154,17 @@ async def test_login_uses_the_threads_app_identity_and_returns_the_settings():
         (UserNotFound("no user"), ThreadsMobileLoginFailed, "wrong_credentials"),
         (ClientConnectionError("proxy reset"), ThreadsMobileActionFailed, "network"),
         (ClientNeedsUpgradeError("upgrade"), ThreadsMobileActionFailed, "action_failed"),
+        (
+            TwoFactorRequired("Instagram accepted the Bloks two-factor verification request, but the response did not include an embedded login payload."),
+            ThreadsMobileActionFailed,
+            "action_failed",
+        ),
+        (
+            ClientGraphqlError("[{'summary': 'Pendaftaran USDID Gagal', 'code': 4789001, 'path': ['usdid_registration']}]"),
+            ThreadsMobileActionFailed,
+            "device_registration_failed",
+        ),
+        (ClientGraphqlError("[{'path': ['xdt_text_feed']}]"), ThreadsMobileActionFailed, "action_failed"),
     ],
 )
 async def test_login_maps_instagrapi_errors(login_error, expected_error, expected_reason):
@@ -195,6 +207,7 @@ async def test_login_reports_a_caa_fallback_as_an_account_block():
         await client.login("threads_user", "secret", "", "")
 
     assert error_info.value.reason == "approval_required"
+    assert "CAA fallback: fallback_triggered; then ClientNeedsUpgradeError" in str(error_info.value)
 
 
 def test_load_session_keeps_the_barcelona_user_agent():
