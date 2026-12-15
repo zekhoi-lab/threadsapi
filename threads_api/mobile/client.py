@@ -339,6 +339,12 @@ class ThreadsMobileClient:
     async def quote(self, post_url: str, text: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
         return await self._publish_text_post("quote", post_url, text, {"reply_control": 0, "quoted_post_id": self._media_id(post_url)}, on_step)
 
+    async def post(self, text: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
+        on_step = on_step or ignore_step
+        on_step("compose_post")
+        await self._pause(REPLY_THINK_PAUSE_SECONDS)
+        return await self._send_text_post("post", text, {"reply_control": 0}, on_step)
+
     async def _publish_text_post(
         self, action: str, post_url: str, text: str, text_post_app_info: dict, on_step: Optional[Callable[[str], None]]
     ) -> ThreadsMobileResult:
@@ -346,6 +352,11 @@ class ThreadsMobileClient:
         on_step("view_post")
         await self.post_state(post_url)
         await self._pause(REPLY_THINK_PAUSE_SECONDS)
+        return await self._send_text_post(action, text, text_post_app_info, on_step)
+
+    async def _send_text_post(
+        self, action: str, text: str, text_post_app_info: dict, on_step: Callable[[str], None]
+    ) -> ThreadsMobileResult:
         on_step(f"type_{action}")
         await self.sleep(min(len(text) * random.uniform(*TYPING_SECONDS_PER_CHARACTER), TYPING_PAUSE_LIMIT_SECONDS))
         on_step(f"send_{action}")
@@ -399,6 +410,37 @@ class ThreadsMobileClient:
         if not (status.get("following") or status.get("outgoing_request")):
             raise ThreadsMobileActionFailed("friendship status is not following after the follow request")
         return ThreadsMobileResult(output=True, detail={"following": bool(status.get("following")), "requested": bool(status.get("outgoing_request"))})
+
+    async def get_timeline(self, max_id: Optional[str] = None, on_step: Optional[Callable[[str], None]] = None) -> dict:
+        on_step = on_step or ignore_step
+        on_step("view_feed")
+        data = dict(TIMELINE_DATA)
+        if max_id:
+            data["max_id"] = max_id
+            data["reason"] = "pagination"
+        result = await self._request("feed/text_post_app_timeline/", data)
+        posts = []
+        for feed_item in result.get("feed_items") or []:
+            thread_items = feed_item.get("thread_items")
+            if not thread_items and feed_item.get("post"):
+                thread_items = [feed_item]
+            for thread_item in thread_items or []:
+                post = thread_item.get("post") or {}
+                code = post.get("code")
+                if not code:
+                    continue
+                user = post.get("user") or {}
+                username = user.get("username") or ""
+                posts.append(
+                    {
+                        "post_url": f"{THREADS_WEB_BASE_URL}/@{username}/post/{code}",
+                        "code": code,
+                        "media_id": str(post.get("pk") or ""),
+                        "username": username,
+                        "user_id": str(user.get("pk") or ""),
+                    }
+                )
+        return {"posts": posts, "next_max_id": result.get("next_max_id")}
 
     @staticmethod
     def _media_id(post_url: str) -> str:
