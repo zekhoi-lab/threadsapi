@@ -299,6 +299,65 @@ async def test_quote_fails_without_a_post_code():
 
 
 @pytest.mark.asyncio
+async def test_post_publishes_an_original_text_post_without_a_target():
+    fake = FakeInstagrapi([{"status": "ok", "media": {"code": "DgSBDnqkgbV", "user": {"username": "threads_user"}}}])
+
+    result = await make_client(fake).post("Selamat pagi!")
+
+    endpoint, data = fake.requests[0]
+    app_info = json.loads(data["text_post_app_info"])
+    assert result.output == "https://www.threads.com/@threads_user/post/DgSBDnqkgbV"
+    assert result.detail == {"code": "DgSBDnqkgbV"}
+    assert endpoint == "media/configure_text_only_post/"
+    assert "reply_id" not in app_info and "quoted_post_id" not in app_info
+    assert (data["caption"], data["publish_mode"]) == ("Selamat pagi!", "text_post")
+    assert len(fake.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_post_fails_without_a_post_code():
+    fake = FakeInstagrapi([{"status": "fail"}])
+
+    with pytest.raises(ThreadsMobileActionFailed, match="post response has no post code"):
+        await make_client(fake).post("Selamat pagi!")
+
+
+@pytest.mark.asyncio
+async def test_get_timeline_parses_feed_posts_and_paginates():
+    page = {
+        "feed_items": [
+            {"thread_items": [{"post": {"pk": 111, "code": "AAA", "user": {"pk": 1, "username": "alice"}}}]},
+            {
+                "thread_items": [
+                    {"post": {"pk": 222, "code": "BBB", "user": {"pk": 2, "username": "bob"}}},
+                    {"post": {"user": {"username": "no_code"}}},
+                ]
+            },
+        ],
+        "next_max_id": "cursor-2",
+    }
+    fake = FakeInstagrapi([page, {"feed_items": [], "next_max_id": None}])
+    client = make_client(fake)
+
+    first = await client.get_timeline()
+    second = await client.get_timeline("cursor-2")
+
+    assert first["next_max_id"] == "cursor-2"
+    assert [post["code"] for post in first["posts"]] == ["AAA", "BBB"]
+    assert first["posts"][0] == {
+        "post_url": "https://www.threads.com/@alice/post/AAA",
+        "code": "AAA",
+        "media_id": "111",
+        "username": "alice",
+        "user_id": "1",
+    }
+    assert fake.requests[0] == ("feed/text_post_app_timeline/", {"pagination_source": "text_post_feed_threads", "reason": "cold_start_fetch"})
+    assert fake.requests[1][1]["max_id"] == "cursor-2"
+    assert fake.requests[1][1]["reason"] == "pagination"
+    assert second["posts"] == []
+
+
+@pytest.mark.asyncio
 async def test_repost_and_follow_check_the_response():
     fake = FakeInstagrapi([
         thread_with({}),
