@@ -622,6 +622,7 @@ class UsdidThenSuccessInstagrapi(FakeInstagrapi):
         super().__init__()
         self.login_attempts = 0
         self.devices_used = []
+        self.android_device_ids_used = []
         self.usdid_regenerated = 0
 
     def set_device(self, device, reset=False):
@@ -637,6 +638,7 @@ class UsdidThenSuccessInstagrapi(FakeInstagrapi):
     def login(self, username, password, verification_code=""):
         self.login_attempts += 1
         self.devices_used.append(self.device_settings.get("model"))
+        self.android_device_ids_used.append(self.android_device_id)
         if self.login_attempts == 1:
             raise ClientGraphqlError("[{'summary': 'Pendaftaran USDID Gagal', 'path': ['usdid_registration']}]")
         self.authorization = "Bearer IGT:2:token"
@@ -644,7 +646,7 @@ class UsdidThenSuccessInstagrapi(FakeInstagrapi):
 
 
 @pytest.mark.asyncio
-async def test_login_retries_once_with_a_new_usdid_key_on_the_same_device_when_usdid_is_rejected():
+async def test_login_tries_the_derived_device_first_and_retries_once_on_a_new_device_when_usdid_is_rejected():
     fake = UsdidThenSuccessInstagrapi()
     client = make_client(fake)
 
@@ -652,9 +654,10 @@ async def test_login_retries_once_with_a_new_usdid_key_on_the_same_device_when_u
 
     assert settings["authorization_data"] == {"sessionid": "s"}
     assert fake.login_attempts == 2
+    assert fake.devices_used[0] == device_for_username("threads_user")["model"]
+    assert fake.android_device_ids_used[0] == uuids_for_username("threads_user")["android_device_id"]
+    assert fake.android_device_ids_used[1].endswith("reset")
     assert fake.usdid_regenerated == 1
-    assert fake.devices_used == [device_for_username("threads_user")["model"]] * 2
-    assert fake.android_device_id == uuids_for_username("threads_user")["android_device_id"]
 
 
 @pytest.mark.asyncio
