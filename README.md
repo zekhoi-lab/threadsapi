@@ -62,7 +62,7 @@ Table of content:
   - `quote(url, text)`: posts a quote of the post and returns the new post URL;
   - `repost(url)`;
   - `follow(username)`: reads the follow state first (`friendships/show/<id>/`) and sends no request for an account already followed or requested;
-  - `post(text)`: an original text post, returns its URL.
+  - `post(text, image_paths=())`: an original post, returns its URL. With one image it is a photo post (`configure_text_post_app_feed`), with 2–20 a carousel (`configure_text_post_app_sidecar`); images are JPEG, PNG or WebP files, uploaded with instagrapi's `photo_rupload` and checked before any request.
 - **Reads** (for warm-up sessions), each one request batch like the app makes on that screen:
   - `get_timeline(max_id)`: one page of the home feed; each post has `post_url`, `code`, `media_id`, `username`, `user_id`, and `has_liked` / `following` when the feed carries them (otherwise `None`);
   - `view_post(url)`: the post and its replies (`text_feed/<id>/replies/`);
