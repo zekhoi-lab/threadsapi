@@ -62,7 +62,7 @@ Table of content:
   - `quote(url, text)`: posts a quote of the post and returns the new post URL;
   - `repost(url)`;
   - `follow(username)`: reads the follow state first (`friendships/show/<id>/`) and sends no request for an account already followed or requested;
-  - `post(text, image_paths=())`: an original post, returns its URL. With one image it is a photo post (`configure_text_post_app_feed`), with 2–20 a carousel (`configure_text_post_app_sidecar`); images are JPEG, PNG or WebP files, uploaded with instagrapi's `photo_rupload` and checked before any request.
+  - `post(text, media_paths=())`: an original post, returns its URL. One image is a photo post (`configure_text_post_app_feed`), one MP4 video a video post (upload to `rupload_igvideo` with `is_threads`, cover upload, `upload_finish/?video=1`, then `configure_text_post_app_feed/?video=1`), and 2–20 images or videos a carousel (`configure_text_post_app_sidecar`) in the given order. Files are JPEG, PNG, WebP or MP4, checked before any request. Videos need `ffmpeg` (`FFMPEG_PATH` or on `PATH`) for the cover frame; `upload_finish` and the configure call are retried while Threads is still transcoding.
 - **Reads** (for warm-up sessions), each one request batch like the app makes on that screen:
   - `get_timeline(max_id)`: one page of the home feed; each post has `post_url`, `code`, `media_id`, `username`, `user_id`, and `has_liked` / `following` when the feed carries them (otherwise `None`);
   - `view_post(url)`: the post and its replies (`text_feed/<id>/replies/`);
