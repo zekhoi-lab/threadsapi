@@ -373,6 +373,10 @@ def usdid_settings_for_username(username: str) -> dict:
     }
 
 
+def random_device() -> dict:
+    return dict(random.choice(ANDROID_DEVICES))
+
+
 def barcelona_user_agent(device_settings: dict, app: dict = THREADS_APP, locale: str = THREADS_LOCALE) -> str:
     return (
         f"Barcelona {app['app_version']} Android ({device_settings['android_version']}/{device_settings['android_release']}; "
@@ -412,8 +416,12 @@ class ThreadsMobileClient:
         self.client.user_agent = barcelona_user_agent(self.client.device_settings, self.app)
 
     def refresh_device_identity(self) -> None:
+        self.client.set_device(random_device(), reset=True)
         if hasattr(self.client, "usdid_generate"):
             self.client.usdid_generate(force=True)
+        self.client.app_id = THREADS_APP_ID
+        self.client.set_app(dict(self.app))
+        self.client.user_agent = barcelona_user_agent(self.client.device_settings, self.app)
 
     async def login(
         self,
@@ -460,7 +468,7 @@ class ThreadsMobileClient:
                 ) from error
             if is_usdid_registration_failure(error):
                 if retry_device_registration:
-                    logger.info("threads_mobile usdid rejected, retrying once with a new usdid key on the same device")
+                    logger.info("threads_mobile usdid rejected, retrying once with a new device and usdid key")
                     self.session_loaded = False
                     self.refresh_device_identity()
                     return await self.login(username, password, two_factor_key, proxy, device=self.client.device_settings)
