@@ -22,6 +22,7 @@ from instagrapi.exceptions import (
     UserNotFound,
 )
 
+from threads_api.mobile import client as mobile_client_module
 from threads_api.mobile import (
     ANDROID_DEVICES,
     THREADS_APP_ID,
@@ -116,11 +117,18 @@ class FakeInstagrapi:
         self.user_agent = "Instagram 458.0.0.0.109 Android"
 
     def photo_rupload(self, path, upload_id="", to_album=False):
+        if upload_id:
+            self.uploads.append(("cover", upload_id, to_album))
+            return upload_id, 544, 428
         self.uploads.append((path.name, to_album))
         response = self.upload_responses.pop(0)
         if isinstance(response, Exception):
             raise response
         return response, 1080, 1350
+
+    def video_rupload(self, path, thumbnail=None, to_album=False):
+        self.uploads.append((path.name, to_album))
+        return self.upload_responses.pop(0), 544, 428, 3.52, thumbnail
 
     def private_request(self, endpoint, data=None, params=None):
         self.requests.append((endpoint, data))
@@ -503,6 +511,59 @@ def test_instagrapi_client_allows_a_direct_send_after_a_finished_request(monkeyp
     assert sent == ["bloks/apps/com.bloks.www.caa.login.process_client_data_and_redirect/", "launcher/sync/"]
 
 
+
+class FakeUploadResponse:
+    def __init__(self, status_code):
+        self.status_code = status_code
+        self.text = "{}"
+
+
+class FakeUploadSession:
+    def __init__(self, status_codes):
+        self.status_codes = list(status_codes)
+        self.sent = []
+
+    def get(self, url, headers=None):
+        self.sent.append(("GET", url, headers, None))
+        return FakeUploadResponse(self.status_codes.pop(0))
+
+    def post(self, url, data=None, headers=None):
+        self.sent.append(("POST", url, headers, data))
+        return FakeUploadResponse(self.status_codes.pop(0))
+
+
+@pytest.mark.parametrize("to_album", [False, True])
+def test_instagrapi_client_uploads_videos_as_threads_media(monkeypatch, tmp_path, to_album):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video-bytes")
+    monkeypatch.setattr(mobile_client_module, "read_video_metadata_with_fallback", lambda path: type("Metadata", (), {"width": 544, "height": 428, "duration": 3.52})())
+    monkeypatch.setattr(ThreadsInstagrapiClient, "user_id", 47364922166)
+    client = ThreadsInstagrapiClient()
+    client.private = FakeUploadSession([200, 200])
+    monkeypatch.setattr(client, "request_log", lambda response: None)
+
+    upload_id, width, height, duration, _ = client.video_rupload(video, tmp_path / "cover.jpg", to_album=to_album)
+
+    (_, start_url, start_headers, _), (_, upload_url, upload_headers, body) = client.private.sent
+    params = json.loads(start_headers["X-Instagram-Rupload-Params"])
+    assert start_url == upload_url and "/rupload_igvideo/" in upload_url
+    assert (params["is_threads"], params["media_type"], params["upload_id"]) == ("1", "2", upload_id)
+    assert (params.get("is_sidecar"), params["upload_media_duration_ms"]) == ("1" if to_album else None, "3520")
+    assert (body, upload_headers["X-Entity-Type"], (width, height, duration)) == (b"video-bytes", "video/mp4", (544, 428, 3.52))
+
+
+def test_instagrapi_client_raises_when_threads_refuses_the_video_upload(monkeypatch, tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video-bytes")
+    monkeypatch.setattr(mobile_client_module, "read_video_metadata_with_fallback", lambda path: type("Metadata", (), {"width": 544, "height": 428, "duration": 3.52})())
+    monkeypatch.setattr(ThreadsInstagrapiClient, "user_id", 47364922166)
+    client = ThreadsInstagrapiClient()
+    client.private = FakeUploadSession([200, 400])
+    monkeypatch.setattr(client, "request_log", lambda response: None)
+
+    with pytest.raises(ClientError):
+        client.video_rupload(video, tmp_path / "cover.jpg")
+
 class UsdidThenSuccessInstagrapi(FakeInstagrapi):
     def __init__(self):
         super().__init__()
@@ -734,6 +795,16 @@ async def test_login_transport_timeout_is_a_network_failure():
 POSTED = {"status": "ok", "media": {"code": "DgSBDnqkgbV", "user": {"username": "threads_user"}}}
 
 
+@pytest.fixture
+def fake_video_cover(monkeypatch, tmp_path):
+    def video_cover(video, directory):
+        cover = tmp_path / f"{video.stem}.cover.jpg"
+        cover.write_bytes(b"cover")
+        return cover
+
+    monkeypatch.setattr(mobile_client_module, "video_cover", video_cover)
+
+
 def image_files(tmp_path, *names):
     paths = []
     for name in names:
@@ -765,7 +836,7 @@ async def test_post_with_several_images_configures_a_carousel_in_order(tmp_path)
     fake = FakeInstagrapi([POSTED])
     fake.upload_responses = ["1765000000001", "1765000000002"]
 
-    await make_client(fake).post("Pagi!", image_paths=image_files(tmp_path, "first.png", "second.webp"))
+    await make_client(fake).post("Pagi!", media_paths=image_files(tmp_path, "first.png", "second.webp"))
 
     endpoint, data = fake.requests[0]
     assert fake.uploads == [("first.png", True), ("second.webp", True)]
@@ -777,13 +848,13 @@ async def test_post_with_several_images_configures_a_carousel_in_order(tmp_path)
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "names",
-    [("animation.gif",), ("no_extension",), tuple(f"photo{index}.jpg" for index in range(21))],
+    [("animation.gif",), ("clip.mov",), ("no_extension",), tuple(f"photo{index}.jpg" for index in range(21))],
 )
-async def test_post_rejects_invalid_images_before_any_request(tmp_path, names):
+async def test_post_rejects_invalid_media_before_any_request(tmp_path, names):
     fake = FakeInstagrapi([POSTED])
 
     with pytest.raises(ThreadsMobileActionFailed):
-        await make_client(fake).post("Pagi!", image_paths=image_files(tmp_path, *names))
+        await make_client(fake).post("Pagi!", media_paths=image_files(tmp_path, *names))
 
     assert fake.uploads == [] and fake.requests == []
 
@@ -793,7 +864,7 @@ async def test_post_rejects_a_missing_image_file(tmp_path):
     fake = FakeInstagrapi([POSTED])
 
     with pytest.raises(ThreadsMobileActionFailed):
-        await make_client(fake).post("Pagi!", image_paths=[str(tmp_path / "missing.jpg")])
+        await make_client(fake).post("Pagi!", media_paths=[str(tmp_path / "missing.jpg")])
 
     assert fake.uploads == [] and fake.requests == []
 
@@ -804,6 +875,60 @@ async def test_post_does_not_configure_when_an_upload_fails(tmp_path):
     fake.upload_responses = [PhotoNotUpload("upload failed")]
 
     with pytest.raises(ThreadsMobileActionFailed):
-        await make_client(fake).post("Pagi!", image_paths=image_files(tmp_path, "photo.jpg"))
+        await make_client(fake).post("Pagi!", media_paths=image_files(tmp_path, "photo.jpg"))
 
     assert fake.requests == []
+
+
+@pytest.mark.asyncio
+async def test_post_with_one_video_finishes_the_upload_and_configures_a_video_post(tmp_path, fake_video_cover):
+    fake = FakeInstagrapi([{"status": "ok"}, POSTED])
+    fake.upload_responses = ["1765000000001"]
+
+    await make_client(fake).post("Pagi!", media_paths=image_files(tmp_path, "clip.mp4"))
+
+    (finish_endpoint, finish_data), (endpoint, data) = fake.requests
+    assert fake.uploads == [("clip.mp4", False), ("cover", "1765000000001", False)]
+    assert finish_endpoint == "media/upload_finish/?video=1"
+    assert (finish_data["upload_id"], finish_data["length"], finish_data["source_type"]) == ("1765000000001", 3.52, "4")
+    assert endpoint == "media/configure_text_post_app_feed/?video=1"
+    assert (data["upload_id"], data["length"], data["poster_frame_index"]) == ("1765000000001", 3.52, 0)
+    assert data["clips"] == [{"length": 3.52, "source_type": "4"}]
+    assert data["extra"] == {"source_width": 544, "source_height": 428}
+
+
+@pytest.mark.asyncio
+async def test_post_with_images_and_videos_keeps_their_order_in_the_carousel(tmp_path, fake_video_cover):
+    fake = FakeInstagrapi([{"status": "ok"}, POSTED])
+    fake.upload_responses = ["1765000000001", "1765000000002"]
+
+    await make_client(fake).post("Pagi!", media_paths=image_files(tmp_path, "clip.mp4", "photo.jpg"))
+
+    endpoint, data = fake.requests[1]
+    assert fake.uploads[1] == ("cover", "1765000000001", True)
+    children = data["children_metadata"]
+    assert endpoint == "media/configure_text_post_app_sidecar/"
+    assert [child["upload_id"] for child in children] == ["1765000000001", "1765000000002"]
+    assert (children[0]["length"], "length" in children[1]) == (3.52, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "expected_requests"),
+    [(("clip.mp4",), 4), (("photo.jpg",), 1)],
+)
+async def test_post_retries_only_while_a_video_is_transcoding(tmp_path, fake_video_cover, names, expected_requests):
+    transcoding = ClientError("Transcode not finished yet.")
+    responses = [transcoding, {"status": "ok"}, transcoding, POSTED] if names == ("clip.mp4",) else [transcoding, POSTED]
+    fake = FakeInstagrapi(responses)
+    fake.upload_responses = ["1765000000001"]
+
+    post = make_client(fake).post("Pagi!", media_paths=image_files(tmp_path, *names))
+
+    if expected_requests == 1:
+        with pytest.raises(ThreadsMobileActionFailed):
+            await post
+    else:
+        result = await post
+        assert result.output == "https://www.threads.com/@threads_user/post/DgSBDnqkgbV"
+    assert len(fake.requests) == expected_requests

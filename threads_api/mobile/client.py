@@ -4,8 +4,13 @@ import hashlib
 import json
 import logging
 import random
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,7 +19,7 @@ from typing import Optional, Union
 
 import requests
 from curl_cffi.requests import exceptions as curl_exceptions
-from instagrapi import Client
+from instagrapi import Client, config as instagrapi_config
 from instagrapi.exceptions import (
     AccountSuspended,
     ClientConnectionError,
@@ -34,7 +39,9 @@ from instagrapi.exceptions import (
     SentryBlock,
     TwoFactorRequired,
     UserNotFound,
+    VideoNotUpload,
 )
+from instagrapi.utils.video import read_video_metadata_with_fallback
 
 from threads_api import reasons
 from threads_api.mobile.errors import (
@@ -58,8 +65,13 @@ THREADS_LOCALE = "id_ID"
 THREADS_COUNTRY = "ID"
 THREADS_COUNTRY_CODE = 62
 THREADS_TIMEZONE_OFFSET_SECONDS = 7 * 3600
-MAXIMUM_POST_IMAGES = 20
+MAXIMUM_POST_MEDIA = 20
 POST_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+POST_VIDEO_SUFFIXES = (".mp4",)
+VIDEO_COVER_TIMEOUT_SECONDS = 60
+TRANSCODE_PENDING_MARKER = "transcode not finished"
+TRANSCODE_WAIT_SECONDS = (8.0, 12.0)
+TRANSCODE_MAXIMUM_ATTEMPTS = 10
 TIMELINE_DATA = {"pagination_source": "text_post_feed_threads", "reason": "cold_start_fetch"}
 NOTIFICATIONS_PARAMS = {"feed_type": "all", "mark_as_seen": "false", "timezone_offset": str(THREADS_TIMEZONE_OFFSET_SECONDS)}
 VIEW_PAUSE_SECONDS = (4.0, 9.0)
@@ -156,16 +168,43 @@ def target_post(result: dict, media_id: str) -> dict:
     raise ThreadsMobileActionFailed("post state response does not contain the target post")
 
 
-def post_images(image_paths: Sequence[str]) -> list:
-    images = [Path(image_path) for image_path in image_paths]
-    if len(images) > MAXIMUM_POST_IMAGES:
-        raise ThreadsMobileActionFailed(f"a post takes at most {MAXIMUM_POST_IMAGES} images")
-    for image in images:
-        if image.suffix.lower() not in POST_IMAGE_SUFFIXES:
-            raise ThreadsMobileActionFailed(f"unsupported image type {image.suffix or '(none)'}: use JPEG, PNG or WebP")
-        if not image.is_file():
-            raise ThreadsMobileActionFailed("image file not found")
-    return images
+def post_media(media_paths: Sequence[str]) -> list:
+    media = [Path(media_path) for media_path in media_paths]
+    if len(media) > MAXIMUM_POST_MEDIA:
+        raise ThreadsMobileActionFailed(f"a post takes at most {MAXIMUM_POST_MEDIA} images or videos")
+    for item in media:
+        if item.suffix.lower() not in POST_IMAGE_SUFFIXES + POST_VIDEO_SUFFIXES:
+            raise ThreadsMobileActionFailed(f"unsupported media type {item.suffix or '(none)'}: use JPEG, PNG, WebP or MP4")
+        if not item.is_file():
+            raise ThreadsMobileActionFailed("media file not found")
+    return media
+
+
+def is_video(media: Path) -> bool:
+    return media.suffix.lower() in POST_VIDEO_SUFFIXES
+
+
+def video_cover(video: Path, directory: str) -> Path:
+    ffmpeg = os.environ.get("FFMPEG_PATH") or shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ThreadsMobileActionFailed("ffmpeg is needed to make a video cover")
+    cover = Path(directory) / f"{video.stem}.cover.jpg"
+    try:
+        subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-i", str(video), "-frames:v", "1", str(cover)],
+            check=True,
+            capture_output=True,
+            timeout=VIDEO_COVER_TIMEOUT_SECONDS,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise ThreadsMobileActionFailed("could not read a cover frame from the video") from error
+    if not cover.is_file():
+        raise ThreadsMobileActionFailed("could not read a cover frame from the video")
+    return cover
+
+
+def transcode_pending(error: Exception) -> bool:
+    return TRANSCODE_PENDING_MARKER in str(error.__cause__ or error).lower()
 
 
 @dataclass(frozen=True)
@@ -210,6 +249,53 @@ class ThreadsInstagrapiClient(Client):
 
     def account_info(self) -> dict:
         return self.private_request("accounts/current_user/?edit=true")["user"]
+
+    def video_rupload(self, path: Path, thumbnail: Optional[Path] = None, to_album: bool = False, **kwargs) -> tuple:
+        metadata = read_video_metadata_with_fallback(Path(path))
+        upload_id = str(int(time.time() * 1000))
+        upload_name = f"{upload_id}_0_{random.randint(1000000000, 9999999999)}"
+        rupload_params = {
+            "retry_context": json.dumps({"num_step_auto_retry": 0, "num_reupload": 0, "num_step_manual_retry": 0}),
+            "media_type": "2",
+            "xsharing_user_ids": json.dumps([self.user_id]),
+            "upload_id": upload_id,
+            "upload_media_duration_ms": str(int(metadata.duration * 1000)),
+            "upload_media_width": str(metadata.width),
+            "upload_media_height": str(metadata.height),
+            "is_threads": "1",
+        }
+        if to_album:
+            rupload_params["is_sidecar"] = "1"
+        headers = {
+            "Accept-Encoding": "gzip, deflate",
+            "X-Instagram-Rupload-Params": json.dumps(rupload_params),
+            "X_FB_VIDEO_WATERFALL_ID": str(uuid.uuid4()),
+        }
+        if to_album:
+            headers = {"Segment-Start-Offset": "0", "Segment-Type": "3", **headers}
+        upload_url = f"https://{instagrapi_config.API_DOMAIN}/rupload_igvideo/{upload_name}"
+        response = self.private.get(upload_url, headers=headers)
+        self.request_log(response)
+        if response.status_code != 200:
+            raise VideoNotUpload(response.text, response=response)
+        video_data = Path(path).read_bytes()
+        response = self.private.post(
+            upload_url,
+            data=video_data,
+            headers={
+                "Offset": "0",
+                "X-Entity-Name": upload_name,
+                "X-Entity-Length": str(len(video_data)),
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(video_data)),
+                "X-Entity-Type": "video/mp4",
+                **headers,
+            },
+        )
+        self.request_log(response)
+        if response.status_code != 200:
+            raise VideoNotUpload(response.text, response=response)
+        return upload_id, metadata.width, metadata.height, metadata.duration, thumbnail
 
     def login_flow(self) -> bool:
         try:
@@ -434,18 +520,43 @@ class ThreadsMobileClient:
         return await self._publish_text_post("quote", post_url, text, {"reply_control": 0, "quoted_post_id": self._media_id(post_url)}, on_step)
 
     async def post(
-        self, text: str, on_step: Optional[Callable[[str], None]] = None, image_paths: Sequence[str] = ()
+        self, text: str, on_step: Optional[Callable[[str], None]] = None, media_paths: Sequence[str] = ()
     ) -> ThreadsMobileResult:
         on_step = on_step or ignore_step
-        images = post_images(image_paths)
+        media = post_media(media_paths)
         on_step("compose_post")
         await self._pause(REPLY_THINK_PAUSE_SECONDS)
-        upload_ids = []
-        for image in images:
-            on_step("upload_media")
-            upload_id, _, _ = await self._call(self.client.photo_rupload, image, to_album=len(images) > 1)
-            upload_ids.append(str(upload_id))
-        return await self._send_text_post("post", text, {"reply_control": 0}, on_step, upload_ids)
+        with tempfile.TemporaryDirectory() as cover_directory:
+            uploads = [await self._upload_media(item, len(media) > 1, cover_directory, on_step) for item in media]
+        return await self._send_text_post("post", text, {"reply_control": 0}, on_step, uploads)
+
+    async def _upload_media(self, media: Path, to_album: bool, cover_directory: str, on_step: Callable[[str], None]) -> dict:
+        on_step("upload_media")
+        if not is_video(media):
+            upload_id, _, _ = await self._call(self.client.photo_rupload, media, to_album=to_album)
+            return {"upload_id": str(upload_id)}
+        cover = await asyncio.to_thread(video_cover, media, cover_directory)
+        upload_id, width, height, duration, _ = await self._call(self.client.video_rupload, media, cover, to_album=to_album)
+        await self._call(self.client.photo_rupload, cover, str(upload_id), to_album=to_album)
+        video = {
+            "length": duration,
+            "clips": [{"length": duration, "source_type": "4"}],
+            "poster_frame_index": 0,
+            "audio_muted": False,
+        }
+        await self._request_while_transcoding(
+            "media/upload_finish/?video=1",
+            {
+                **self._base_data(),
+                "timezone_offset": str(self.client.timezone_offset),
+                "source_type": "4",
+                "device_id": self.client.android_device_id,
+                "upload_id": str(upload_id),
+                **video,
+            },
+            TRANSCODE_MAXIMUM_ATTEMPTS,
+        )
+        return {"upload_id": str(upload_id), **video, "extra": {"source_width": width, "source_height": height}}
 
     async def _publish_text_post(
         self, action: str, post_url: str, text: str, text_post_app_info: dict, on_step: Optional[Callable[[str], None]]
@@ -457,7 +568,7 @@ class ThreadsMobileClient:
         return await self._send_text_post(action, text, text_post_app_info, on_step)
 
     async def _send_text_post(
-        self, action: str, text: str, text_post_app_info: dict, on_step: Callable[[str], None], upload_ids: Sequence[str] = ()
+        self, action: str, text: str, text_post_app_info: dict, on_step: Callable[[str], None], uploads: Sequence[dict] = ()
     ) -> ThreadsMobileResult:
         on_step(f"type_{action}")
         await self.sleep(min(len(text) * random.uniform(*TYPING_SECONDS_PER_CHARACTER), TYPING_PAUSE_LIMIT_SECONDS))
@@ -474,21 +585,22 @@ class ThreadsMobileClient:
             "publish_mode": "text_post",
         }
         endpoint = "media/configure_text_only_post/"
-        if len(upload_ids) == 1:
-            endpoint = "media/configure_text_post_app_feed/"
+        if len(uploads) == 1:
+            endpoint = "media/configure_text_post_app_feed/?video=1" if "length" in uploads[0] else "media/configure_text_post_app_feed/"
             data.pop("publish_mode")
-            data.update({"upload_id": upload_ids[0], "scene_capture_type": ""})
-        elif upload_ids:
+            data.update({**uploads[0], "scene_capture_type": ""})
+        elif uploads:
             endpoint = "media/configure_text_post_app_sidecar/"
             data.pop("publish_mode")
             data.update({
                 "client_sidecar_id": str(int(time.time() * 1000)),
                 "children_metadata": [
-                    {"upload_id": upload_id, "source_type": "4", "timezone_offset": str(self.client.timezone_offset), "scene_capture_type": ""}
-                    for upload_id in upload_ids
+                    {**upload, "source_type": "4", "timezone_offset": str(self.client.timezone_offset), "scene_capture_type": ""}
+                    for upload in uploads
                 ],
             })
-        result = await self._request(endpoint, data)
+        attempts = TRANSCODE_MAXIMUM_ATTEMPTS if any("length" in upload for upload in uploads) else 1
+        result = await self._request_while_transcoding(endpoint, data, attempts)
         on_step(f"verify_{action}")
         media = result.get("media") or {}
         code = media.get("code")
@@ -557,6 +669,18 @@ class ThreadsMobileClient:
 
     def _base_data(self) -> dict:
         return {"_uid": str(self.client.user_id), "_uuid": self.client.uuid}
+
+    async def _request_while_transcoding(self, endpoint: str, data: dict, attempts: int) -> dict:
+        for attempt in range(1, attempts + 1):
+            try:
+                result = await self._request(endpoint, data)
+            except ThreadsMobileActionFailed as error:
+                if attempt == attempts or not transcode_pending(error):
+                    raise
+            else:
+                if attempt == attempts or TRANSCODE_PENDING_MARKER not in str(result.get("message", "")).lower():
+                    return result
+            await self._pause(TRANSCODE_WAIT_SECONDS)
 
     async def _request(self, endpoint: str, data: Optional[dict] = None, params: Optional[dict] = None) -> dict:
         if params is not None:
