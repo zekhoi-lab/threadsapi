@@ -61,7 +61,13 @@ Table of content:
   - `reply(url, text)`: returns the reply URL;
   - `quote(url, text)`: posts a quote of the post and returns the new post URL;
   - `repost(url)`;
-  - `follow(username)`.
+  - `follow(username)`: reads the follow state first (`friendships/show/<id>/`) and sends no request for an account already followed or requested;
+  - `post(text)`: an original text post, returns its URL.
+- **Reads** (for warm-up sessions), each one request batch like the app makes on that screen:
+  - `get_timeline(max_id)`: one page of the home feed; each post has `post_url`, `code`, `media_id`, `username`, `user_id`, and `has_liked` / `following` when the feed carries them (otherwise `None`);
+  - `view_post(url)`: the post and its replies (`text_feed/<id>/replies/`);
+  - `view_profile(username)`: the follow state and the account's threads (`usernameinfo`, `friendships/show/<id>/`, `text_feed/<id>/profile/`);
+  - `get_notifications()`: the notifications count, without marking them seen (`text_feed/text_app_notifications/`).
 - **Errors** (`threads_api.mobile.errors`):
   - `ThreadsMobileLoginFailed`: credentials or login flow;
   - `ThreadsMobileSessionRejected`: re-login needed;
