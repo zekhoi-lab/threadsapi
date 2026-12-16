@@ -2,6 +2,8 @@ import binascii
 import json
 
 import pytest
+import requests
+from curl_cffi.requests import exceptions as curl_exceptions
 from instagrapi import Client
 from instagrapi.exceptions import (
     AccountSuspended,
@@ -691,3 +693,29 @@ async def test_get_timeline_reads_posts_wrapped_in_text_post_app_thread():
         }],
         "next_max_id": "cursor-3",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        curl_exceptions.Timeout("Operation timed out"),
+        curl_exceptions.ProxyError("proxy refused"),
+        requests.exceptions.ReadTimeout("read timed out"),
+    ],
+)
+async def test_transport_timeouts_are_network_failures(error):
+    with pytest.raises(ThreadsMobileActionFailed) as raised:
+        await make_client(FakeInstagrapi([error])).get_timeline()
+
+    assert raised.value.reason == "network"
+
+
+@pytest.mark.asyncio
+async def test_login_transport_timeout_is_a_network_failure():
+    fake = FakeInstagrapi(login_error=curl_exceptions.Timeout("Operation timed out"))
+
+    with pytest.raises(ThreadsMobileActionFailed) as raised:
+        await make_client(fake).login("threads_user", "password", "", "")
+
+    assert raised.value.reason == "network"
