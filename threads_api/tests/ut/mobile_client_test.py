@@ -90,6 +90,12 @@ class FakeInstagrapi:
     def set_timezone_offset(self, seconds):
         self.timezone_offset = seconds
 
+    def set_uuids(self, uuids):
+        self.phone_id = uuids["phone_id"]
+        self.uuid = uuids["uuid"]
+        self.advertising_id = uuids["advertising_id"]
+        self.android_device_id = uuids["android_device_id"]
+
     def set_device(self, device):
         self.device_settings.update(device)
 
@@ -163,6 +169,35 @@ async def test_login_uses_the_threads_app_identity_and_returns_the_settings():
     assert fake.device_settings["bloks_versioning_id"].startswith("65a59e2c")
     assert (fake.proxy, fake.login_code) == ("http://proxy.example:5000", "123456")
 
+
+
+def device_ids(fake):
+    return (fake.phone_id, fake.uuid, fake.advertising_id, fake.android_device_id)
+
+
+@pytest.mark.asyncio
+async def test_fresh_logins_of_one_username_show_the_same_device_ids():
+    first, second, other = FakeInstagrapi(), FakeInstagrapi(), FakeInstagrapi()
+
+    await make_client(first).login("threads_user", "secret", "", "")
+    await make_client(second).login("Threads_User", "secret", "", "")
+    await make_client(other).login("other_user", "secret", "", "")
+
+    assert device_ids(first) == device_ids(second)
+    assert first.android_device_id.startswith("android-") and len(first.android_device_id) == 24
+    assert all(first_id != other_id for first_id, other_id in zip(device_ids(first), device_ids(other)))
+
+
+@pytest.mark.asyncio
+async def test_login_with_a_saved_session_keeps_the_saved_device_ids():
+    fake = FakeInstagrapi()
+    client = make_client(fake)
+    client.load_session({"uuids": {}}, "")
+    fake.android_device_id = "android-saved"
+
+    await client.login("threads_user", "secret", "", "")
+
+    assert fake.android_device_id == "android-saved"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

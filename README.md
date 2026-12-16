@@ -54,6 +54,7 @@ Table of content:
 `threads_api.mobile.ThreadsMobileClient` logs in as the Threads Android app and likes, replies, quotes, reposts and follows through `i.instagram.com/api/v1`. Install with `pip install "threads-api[mobile]"` (instagrapi >= 3.2.22: bloks login and the curl_cffi transport).
 
 - **Identity:** the Threads app 458.0.0.0.109 (version code `512807025`, its bloks versioning id), app id `3419628305025917`, and a `Barcelona …` user-agent built from the device. Locale `id_ID`, country `ID`, UTC+7 by default.
+- **Device:** the phone model and the device ids (`android_device_id`, `uuid`, `phone_id`, `advertising_id`) come from the username, so a fresh login without a saved session shows the same phone every time. A saved session keeps its own device. `DEVICE_IDENTITY_VERSION` changes the ids of every account.
 - **Login:** instagrapi's bloks CAA login with TOTP. The post-login routine is a Threads cold start instead of Instagram's reels tray, which the Threads app answers with 404.
 - **Session:** `login()` returns the settings; save them and use `load_session(settings, proxy)` next time instead of logging in again. The Barcelona user-agent is re-applied after loading.
 - **Actions** read the post (`text_feed/<id>/replies/`) first and pause like a person:

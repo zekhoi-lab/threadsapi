@@ -85,6 +85,7 @@ THROTTLE_ERRORS = (PleaseWaitFewMinutes, RateLimitError, ClientThrottledError)
 CAA_FALLBACK_MARKER = "CAA_LOGIN_FALLBACK:"
 CAA_FALLBACK_PATTERN = re.compile(r"CAA_LOGIN_FALLBACK:([A-Za-z0-9_]+)")
 USDID_REGISTRATION_PATH = "usdid_registration"
+DEVICE_IDENTITY_VERSION = 1
 TWO_FACTOR_NO_LOGIN_PAYLOAD = "did not include an embedded login payload"
 NETWORK_ERRORS = (ClientConnectionError, ClientRequestTimeout, ClientIncompleteReadError)
 TRANSPORT_NETWORK_ERRORS = (
@@ -343,6 +344,18 @@ def device_for_username(username: str) -> dict:
     return dict(ANDROID_DEVICES[int.from_bytes(digest[:4], "big") % len(ANDROID_DEVICES)])
 
 
+def uuids_for_username(username: str) -> dict:
+    def seeded(name: str) -> bytes:
+        return hashlib.sha256(f"{username.lower()}:v{DEVICE_IDENTITY_VERSION}:{name}".encode()).digest()
+
+    return {
+        "phone_id": str(uuid.UUID(bytes=seeded("phone_id")[:16], version=4)),
+        "uuid": str(uuid.UUID(bytes=seeded("uuid")[:16], version=4)),
+        "advertising_id": str(uuid.UUID(bytes=seeded("advertising_id")[:16], version=4)),
+        "android_device_id": f"android-{seeded('android_device_id').hex()[:16]}",
+    }
+
+
 def random_device() -> dict:
     return dict(random.choice(ANDROID_DEVICES))
 
@@ -402,7 +415,10 @@ class ThreadsMobileClient:
         device: Optional[dict] = None,
         retry_device_registration: bool = False,
     ) -> dict:
-        self.apply_identity(proxy, device or (None if self.session_loaded else device_for_username(username)))
+        fresh_device = device is None and not self.session_loaded
+        self.apply_identity(proxy, device or (device_for_username(username) if fresh_device else None))
+        if fresh_device:
+            self.client.set_uuids(uuids_for_username(username))
         try:
             code = self.client.totp_generate_code(two_factor_key.replace(" ", "")) if two_factor_key else ""
         except (ValueError, binascii.Error) as error:
