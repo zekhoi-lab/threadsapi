@@ -636,11 +636,11 @@ async def test_view_profile_reads_the_follow_state_and_the_profile_threads():
 
 @pytest.mark.asyncio
 async def test_get_notifications_reads_without_marking_them_seen():
-    fake = FakeInstagrapi([{"status": "ok", "new_stories": [{"pk": 1}], "old_stories": [{"pk": 2}, {"pk": 3}], "next_max_id": "next"}])
+    fake = FakeInstagrapi([{"status": "ok", "priority_stories": [{"pk": 0}], "new_stories": [{"pk": 1}], "old_stories": [{"pk": 2}, {"pk": 3}], "next_max_id": "next"}])
 
     notifications = await make_client(fake).get_notifications()
 
-    assert notifications == {"count": 3, "next_max_id": "next"}
+    assert notifications == {"count": 4, "next_max_id": "next"}
     assert fake.requests == [("text_feed/text_app_notifications/", None)]
     assert fake.request_params == [{"feed_type": "all", "mark_as_seen": "false", "timezone_offset": "25200"}]
 

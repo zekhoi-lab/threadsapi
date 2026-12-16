@@ -379,7 +379,7 @@ class ThreadsMobileClient:
         on_step = on_step or ignore_step
         on_step("view_notifications")
         result = await self._request("text_feed/text_app_notifications/", params=dict(NOTIFICATIONS_PARAMS))
-        stories = (result.get("new_stories") or []) + (result.get("old_stories") or [])
+        stories = [story for key in ("priority_stories", "new_stories", "old_stories") for story in result.get(key) or []]
         return {"count": len(stories), "next_max_id": result.get("next_max_id")}
 
     async def like(self, post_url: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
