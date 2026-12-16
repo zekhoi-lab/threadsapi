@@ -55,6 +55,7 @@ class FakeInstagrapi:
         self.responses = list(responses or [])
         self.login_error = login_error
         self.requests = []
+        self.request_params = []
         self.device_settings = dict(DEVICE)
         self.user_agent = "Instagram 449.0.0.52.84 Android"
         self.app_id = "567067343352427"
@@ -109,8 +110,9 @@ class FakeInstagrapi:
         self.device_settings.update(settings.get("device_settings", {}))
         self.user_agent = "Instagram 458.0.0.0.109 Android"
 
-    def private_request(self, endpoint, data=None):
+    def private_request(self, endpoint, data=None, params=None):
         self.requests.append((endpoint, data))
+        self.request_params.append(params)
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -350,6 +352,8 @@ async def test_get_timeline_parses_feed_posts_and_paginates():
         "media_id": "111",
         "username": "alice",
         "user_id": "1",
+        "has_liked": None,
+        "following": None,
     }
     assert fake.requests[0] == ("feed/text_post_app_timeline/", {"pagination_source": "text_post_feed_threads", "reason": "cold_start_fetch"})
     assert fake.requests[1][1]["max_id"] == "cursor-2"
@@ -363,6 +367,7 @@ async def test_repost_and_follow_check_the_response():
         thread_with({}),
         {"status": "ok", "repost_id": 1},
         {"status": "ok", "user": {"pk": 80416846241}},
+        {"status": "ok", "following": False, "outgoing_request": False},
         {"status": "ok", "friendship_status": {"following": True}},
     ])
     client = make_client(fake)
@@ -372,7 +377,8 @@ async def test_repost_and_follow_check_the_response():
 
     assert repost.detail == {"repost_id": "1"} and fake.requests[1][0] == "repost/create_repost/"
     assert follow.detail == {"following": True, "requested": False}
-    assert fake.requests[3][0] == "friendships/create/80416846241/"
+    assert fake.requests[3][0] == "friendships/show/80416846241/"
+    assert fake.requests[4][0] == "friendships/create/80416846241/"
 
 
 @pytest.mark.asyncio
@@ -551,3 +557,137 @@ async def test_login_reports_device_registration_failed_when_the_retry_also_fail
 
     assert error_info.value.reason == "device_registration_failed"
     assert fake.login_attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_get_timeline_keeps_the_liked_and_following_state_when_the_feed_has_it():
+    page = {
+        "feed_items": [
+            {
+                "thread_items": [
+                    {"post": {"pk": 111, "code": "AAA", "has_liked": True, "user": {"pk": 1, "username": "alice", "friendship_status": {"following": True}}}},
+                    {"post": {"pk": 222, "code": "BBB", "has_liked": "yes", "user": {"pk": 2, "username": "bob", "friendship_status": {}}}},
+                ]
+            }
+        ],
+    }
+
+    timeline = await make_client(FakeInstagrapi([page])).get_timeline()
+
+    assert [(post["has_liked"], post["following"]) for post in timeline["posts"]] == [(True, True), (None, None)]
+
+
+@pytest.mark.asyncio
+async def test_follow_does_not_send_a_request_for_an_account_already_followed_or_requested():
+    for friendship in ({"following": True, "outgoing_request": False}, {"following": False, "outgoing_request": True}):
+        fake = FakeInstagrapi([{"status": "ok", "user": {"pk": 80416846241}}, {"status": "ok", **friendship}])
+
+        follow = await make_client(fake).follow("onlyfaadz")
+
+        assert follow.detail["already_following"] is True
+        assert [endpoint for endpoint, _ in fake.requests] == ["users/onlyfaadz/usernameinfo/", "friendships/show/80416846241/"]
+
+
+@pytest.mark.asyncio
+async def test_view_post_returns_the_target_post_and_its_replies():
+    response = thread_with({"code": "B1LbfVPlwIA", "has_liked": False, "user": {"pk": 9, "username": "author"}}, ancestors=[{"pk": 1, "code": "ROOT"}])
+    response["reply_threads"] = [
+        {"thread_items": [{"post": {"pk": 333, "code": "CCC", "user": {"pk": 3, "username": "carol"}}}]},
+        {"thread_items": [{"post": {"user": {"username": "no_code"}}}]},
+    ]
+    steps = []
+    fake = FakeInstagrapi([response])
+
+    viewed = await make_client(fake).view_post(POST_URL, steps.append)
+
+    assert viewed["post"]["code"] == "B1LbfVPlwIA" and viewed["post"]["has_liked"] is False
+    assert [reply["username"] for reply in viewed["replies"]] == ["carol"]
+    assert fake.requests == [(f"text_feed/{MEDIA_ID}/replies/", None)]
+    assert steps == ["view_post"]
+
+
+@pytest.mark.asyncio
+async def test_view_profile_reads_the_follow_state_and_the_profile_threads():
+    fake = FakeInstagrapi([
+        {"status": "ok", "user": {"pk": 42}},
+        {"status": "ok", "following": False, "outgoing_request": True},
+        {"status": "ok", "threads": [{"thread_items": [{"post": {"pk": 444, "code": "DDD", "user": {"pk": 42, "username": "dave"}}}]}]},
+    ])
+
+    profile = await make_client(fake).view_profile("dave")
+
+    assert profile == {
+        "user_id": "42",
+        "username": "dave",
+        "following": False,
+        "requested": True,
+        "posts": [{
+            "post_url": "https://www.threads.com/@dave/post/DDD",
+            "code": "DDD",
+            "media_id": "444",
+            "username": "dave",
+            "user_id": "42",
+            "has_liked": None,
+            "following": None,
+        }],
+    }
+    assert [endpoint for endpoint, _ in fake.requests] == ["users/dave/usernameinfo/", "friendships/show/42/", "text_feed/42/profile/"]
+
+
+@pytest.mark.asyncio
+async def test_get_notifications_reads_without_marking_them_seen():
+    fake = FakeInstagrapi([{"status": "ok", "priority_stories": [{"pk": 0}], "new_stories": [{"pk": 1}], "old_stories": [{"pk": 2}, {"pk": 3}], "next_max_id": "next"}])
+
+    notifications = await make_client(fake).get_notifications()
+
+    assert notifications == {"count": 4, "next_max_id": "next"}
+    assert fake.requests == [("text_feed/text_app_notifications/", None)]
+    assert fake.request_params == [{"feed_type": "all", "mark_as_seen": "false", "timezone_offset": "25200"}]
+
+
+@pytest.mark.asyncio
+async def test_reads_map_a_blocked_account():
+    with pytest.raises(ThreadsMobileAccountBlocked):
+        await make_client(FakeInstagrapi([ChallengeRequired("challenge_required")])).get_notifications()
+
+
+@pytest.mark.asyncio
+async def test_get_timeline_reads_posts_wrapped_in_text_post_app_thread():
+    page = {
+        "feed_items": [
+            {
+                "text_post_app_thread": {
+                    "thread_type": "thread",
+                    "thread_items": [
+                        {
+                            "line_type": "none",
+                            "post": {
+                                "pk": 555,
+                                "code": "EEE",
+                                "has_liked": False,
+                                "user": {"pk": 5, "username": "erin", "friendship_status": {"following": False, "followed_by": False}},
+                            },
+                        }
+                    ],
+                }
+            },
+            {"text_post_app_thread": {"thread_items": [{"post": {"pk": 666, "user": {"username": "no_code"}}}]}},
+        ],
+        "more_available": True,
+        "next_max_id": "cursor-3",
+    }
+
+    timeline = await make_client(FakeInstagrapi([page])).get_timeline()
+
+    assert timeline == {
+        "posts": [{
+            "post_url": "https://www.threads.com/@erin/post/EEE",
+            "code": "EEE",
+            "media_id": "555",
+            "username": "erin",
+            "user_id": "5",
+            "has_liked": False,
+            "following": False,
+        }],
+        "next_max_id": "cursor-3",
+    }

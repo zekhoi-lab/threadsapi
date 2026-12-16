@@ -55,6 +55,7 @@ THREADS_COUNTRY = "ID"
 THREADS_COUNTRY_CODE = 62
 THREADS_TIMEZONE_OFFSET_SECONDS = 7 * 3600
 TIMELINE_DATA = {"pagination_source": "text_post_feed_threads", "reason": "cold_start_fetch"}
+NOTIFICATIONS_PARAMS = {"feed_type": "all", "mark_as_seen": "false", "timezone_offset": str(THREADS_TIMEZONE_OFFSET_SECONDS)}
 VIEW_PAUSE_SECONDS = (4.0, 9.0)
 REPLY_THINK_PAUSE_SECONDS = (6.0, 12.0)
 TYPING_SECONDS_PER_CHARACTER = (0.12, 0.25)
@@ -97,6 +98,49 @@ def client_error_reason(error: Exception) -> str:
     if isinstance(error, NETWORK_ERRORS):
         return reasons.NETWORK
     return reasons.ACTION_FAILED
+
+
+def optional_bool(value: object) -> Optional[bool]:
+    return value if isinstance(value, bool) else None
+
+
+def parse_post(post: dict) -> Optional[dict]:
+    code = post.get("code")
+    if not code:
+        return None
+    user = post.get("user") or {}
+    username = user.get("username") or ""
+    return {
+        "post_url": f"{THREADS_WEB_BASE_URL}/@{username}/post/{code}",
+        "code": code,
+        "media_id": str(post.get("pk") or ""),
+        "username": username,
+        "user_id": str(user.get("pk") or ""),
+        "has_liked": optional_bool(post.get("has_liked")),
+        "following": optional_bool((user.get("friendship_status") or {}).get("following")),
+    }
+
+
+def posts_from_threads(threads: Optional[list]) -> list:
+    posts = []
+    for thread in threads or []:
+        thread = thread.get("text_post_app_thread") or thread
+        thread_items = thread.get("thread_items")
+        if not thread_items and thread.get("post"):
+            thread_items = [thread]
+        for thread_item in thread_items or []:
+            post = parse_post(thread_item.get("post") or {})
+            if post:
+                posts.append(post)
+    return posts
+
+
+def target_post(result: dict, media_id: str) -> dict:
+    for item in (result.get("containing_thread") or {}).get("thread_items") or []:
+        post = item.get("post") or {}
+        if str(post.get("pk") or "") == media_id or str(post.get("id") or "").startswith(f"{media_id}_"):
+            return post
+    raise ThreadsMobileActionFailed("post state response does not contain the target post")
 
 
 @dataclass(frozen=True)
@@ -308,12 +352,35 @@ class ThreadsMobileClient:
     async def post_state(self, post_url: str) -> dict:
         media_id = self._media_id(post_url)
         result = await self._request(f"text_feed/{media_id}/replies/")
-        items = (result.get("containing_thread") or {}).get("thread_items") or []
-        for item in items:
-            post = item.get("post") or {}
-            if str(post.get("pk") or "") == media_id or str(post.get("id") or "").startswith(f"{media_id}_"):
-                return post
-        raise ThreadsMobileActionFailed("post state response does not contain the target post")
+        return target_post(result, media_id)
+
+    async def view_post(self, post_url: str, on_step: Optional[Callable[[str], None]] = None) -> dict:
+        on_step = on_step or ignore_step
+        media_id = self._media_id(post_url)
+        on_step("view_post")
+        result = await self._request(f"text_feed/{media_id}/replies/")
+        return {"post": parse_post(target_post(result, media_id)), "replies": posts_from_threads(result.get("reply_threads"))}
+
+    async def view_profile(self, username: str, on_step: Optional[Callable[[str], None]] = None) -> dict:
+        on_step = on_step or ignore_step
+        on_step("view_profile")
+        user_id = await self._user_id(username)
+        friendship = await self._request(f"friendships/show/{user_id}/")
+        profile = await self._request(f"text_feed/{user_id}/profile/")
+        return {
+            "user_id": user_id,
+            "username": username,
+            "following": bool(friendship.get("following")),
+            "requested": bool(friendship.get("outgoing_request")),
+            "posts": posts_from_threads(profile.get("threads")),
+        }
+
+    async def get_notifications(self, on_step: Optional[Callable[[str], None]] = None) -> dict:
+        on_step = on_step or ignore_step
+        on_step("view_notifications")
+        result = await self._request("text_feed/text_app_notifications/", params=dict(NOTIFICATIONS_PARAMS))
+        stories = [story for key in ("priority_stories", "new_stories", "old_stories") for story in result.get(key) or []]
+        return {"count": len(stories), "next_max_id": result.get("next_max_id")}
 
     async def like(self, post_url: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
         on_step = on_step or ignore_step
@@ -399,10 +466,13 @@ class ThreadsMobileClient:
     async def follow(self, username: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
         on_step = on_step or ignore_step
         on_step("view_profile")
-        profile = await self._request(f"users/{username}/usernameinfo/")
-        user_id = str((profile.get("user") or {}).get("pk") or "")
-        if not user_id:
-            raise ThreadsMobileActionFailed("profile has no user id")
+        user_id = await self._user_id(username)
+        friendship = await self._request(f"friendships/show/{user_id}/")
+        if friendship.get("following") or friendship.get("outgoing_request"):
+            return ThreadsMobileResult(
+                output=True,
+                detail={"already_following": True, "following": bool(friendship.get("following")), "requested": bool(friendship.get("outgoing_request"))},
+            )
         await self._pause(VIEW_PAUSE_SECONDS)
         on_step("send_follow")
         result = await self._request(f"friendships/create/{user_id}/", {**self._base_data(), "user_id": user_id, "radio_type": "wifi-none"})
@@ -419,28 +489,14 @@ class ThreadsMobileClient:
             data["max_id"] = max_id
             data["reason"] = "pagination"
         result = await self._request("feed/text_post_app_timeline/", data)
-        posts = []
-        for feed_item in result.get("feed_items") or []:
-            thread_items = feed_item.get("thread_items")
-            if not thread_items and feed_item.get("post"):
-                thread_items = [feed_item]
-            for thread_item in thread_items or []:
-                post = thread_item.get("post") or {}
-                code = post.get("code")
-                if not code:
-                    continue
-                user = post.get("user") or {}
-                username = user.get("username") or ""
-                posts.append(
-                    {
-                        "post_url": f"{THREADS_WEB_BASE_URL}/@{username}/post/{code}",
-                        "code": code,
-                        "media_id": str(post.get("pk") or ""),
-                        "username": username,
-                        "user_id": str(user.get("pk") or ""),
-                    }
-                )
-        return {"posts": posts, "next_max_id": result.get("next_max_id")}
+        return {"posts": posts_from_threads(result.get("feed_items")), "next_max_id": result.get("next_max_id")}
+
+    async def _user_id(self, username: str) -> str:
+        profile = await self._request(f"users/{username}/usernameinfo/")
+        user_id = str((profile.get("user") or {}).get("pk") or "")
+        if not user_id:
+            raise ThreadsMobileActionFailed("profile has no user id")
+        return user_id
 
     @staticmethod
     def _media_id(post_url: str) -> str:
@@ -452,9 +508,11 @@ class ThreadsMobileClient:
     def _base_data(self) -> dict:
         return {"_uid": str(self.client.user_id), "_uuid": self.client.uuid}
 
-    async def _request(self, endpoint: str, data: Optional[dict] = None) -> dict:
+    async def _request(self, endpoint: str, data: Optional[dict] = None, params: Optional[dict] = None) -> dict:
         try:
             async with self.lock:
+                if params is not None:
+                    return await asyncio.to_thread(self.client.private_request, endpoint, params=params)
                 if data is None:
                     return await asyncio.to_thread(self.client.private_request, endpoint)
                 return await asyncio.to_thread(self.client.private_request, endpoint, data)
