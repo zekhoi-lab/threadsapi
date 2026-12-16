@@ -10,6 +10,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Optional, Union
 
+import requests
+from curl_cffi.requests import exceptions as curl_exceptions
 from instagrapi import Client
 from instagrapi.exceptions import (
     AccountSuspended,
@@ -69,6 +71,13 @@ CAA_FALLBACK_PATTERN = re.compile(r"CAA_LOGIN_FALLBACK:([A-Za-z0-9_]+)")
 USDID_REGISTRATION_PATH = "usdid_registration"
 TWO_FACTOR_NO_LOGIN_PAYLOAD = "did not include an embedded login payload"
 NETWORK_ERRORS = (ClientConnectionError, ClientRequestTimeout, ClientIncompleteReadError)
+TRANSPORT_NETWORK_ERRORS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+    curl_exceptions.Timeout,
+    curl_exceptions.ConnectionError,
+    curl_exceptions.ProxyError,
+)
 ACTION_REFUSED_MARKERS = ("you cannot like", "you can't like", "cannot repost", "can't repost", "anda tidak dapat")
 
 
@@ -189,7 +198,7 @@ class ThreadsInstagrapiClient(Client):
     def login_flow(self) -> bool:
         try:
             self.private_request("feed/text_post_app_timeline/", data=dict(TIMELINE_DATA))
-        except ClientError as error:
+        except (ClientError, *TRANSPORT_NETWORK_ERRORS) as error:
             logger.info("threads_mobile cold start failed: %s", type(error).__name__)
         return True
 
@@ -332,6 +341,8 @@ class ThreadsMobileClient:
                     reasons.DEVICE_REGISTRATION_FAILED,
                 ) from error
             raise ThreadsMobileActionFailed(f"Threads login failed: {type(error).__name__}", client_error_reason(error)) from error
+        except TRANSPORT_NETWORK_ERRORS as error:
+            raise ThreadsMobileActionFailed(f"Threads login did not reach Threads: {type(error).__name__}", reasons.NETWORK) from error
         if not self.client.authorization:
             raise ThreadsMobileLoginFailed("Threads login returned no bearer token")
         logger.info("threads_mobile login done")
@@ -526,6 +537,8 @@ class ThreadsMobileClient:
             if any(marker in str(error).lower() for marker in ACTION_REFUSED_MARKERS):
                 raise ThreadsMobileAccountBlocked(f"Threads refused the action for this account: {error}", reasons.ACTION_REFUSED) from error
             raise ThreadsMobileActionFailed(f"Threads request failed: {type(error).__name__}", client_error_reason(error)) from error
+        except TRANSPORT_NETWORK_ERRORS as error:
+            raise ThreadsMobileActionFailed(f"Threads request did not reach Threads: {type(error).__name__}", reasons.NETWORK) from error
 
     async def _pause(self, bounds: tuple) -> None:
         await self.sleep(random.uniform(*bounds))
