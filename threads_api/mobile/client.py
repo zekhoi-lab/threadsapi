@@ -124,6 +124,7 @@ def parse_post(post: dict) -> Optional[dict]:
 def posts_from_threads(threads: Optional[list]) -> list:
     posts = []
     for thread in threads or []:
+        thread = thread.get("text_post_app_thread") or thread
         thread_items = thread.get("thread_items")
         if not thread_items and thread.get("post"):
             thread_items = [thread]

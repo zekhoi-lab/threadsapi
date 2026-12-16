@@ -649,3 +649,45 @@ async def test_get_notifications_reads_without_marking_them_seen():
 async def test_reads_map_a_blocked_account():
     with pytest.raises(ThreadsMobileAccountBlocked):
         await make_client(FakeInstagrapi([ChallengeRequired("challenge_required")])).get_notifications()
+
+
+@pytest.mark.asyncio
+async def test_get_timeline_reads_posts_wrapped_in_text_post_app_thread():
+    page = {
+        "feed_items": [
+            {
+                "text_post_app_thread": {
+                    "thread_type": "thread",
+                    "thread_items": [
+                        {
+                            "line_type": "none",
+                            "post": {
+                                "pk": 555,
+                                "code": "EEE",
+                                "has_liked": False,
+                                "user": {"pk": 5, "username": "erin", "friendship_status": {"following": False, "followed_by": False}},
+                            },
+                        }
+                    ],
+                }
+            },
+            {"text_post_app_thread": {"thread_items": [{"post": {"pk": 666, "user": {"username": "no_code"}}}]}},
+        ],
+        "more_available": True,
+        "next_max_id": "cursor-3",
+    }
+
+    timeline = await make_client(FakeInstagrapi([page])).get_timeline()
+
+    assert timeline == {
+        "posts": [{
+            "post_url": "https://www.threads.com/@erin/post/EEE",
+            "code": "EEE",
+            "media_id": "555",
+            "username": "erin",
+            "user_id": "5",
+            "has_liked": False,
+            "following": False,
+        }],
+        "next_max_id": "cursor-3",
+    }
