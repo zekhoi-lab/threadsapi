@@ -34,6 +34,7 @@ from threads_api.mobile import (
     ThreadsMobileSessionRejected,
     device_for_username,
 )
+from threads_api.mobile.client import usdid_settings_for_username, uuids_for_username
 
 POST_URL = "https://www.threads.com/@author/post/B1LbfVPlwIA"
 MEDIA_ID = "2110901750722920960"
@@ -89,6 +90,9 @@ class FakeInstagrapi:
 
     def set_timezone_offset(self, seconds):
         self.timezone_offset = seconds
+
+    def set_usdid_settings(self, settings=None):
+        self.usdid_settings = settings or {}
 
     def set_uuids(self, uuids):
         self.phone_id = uuids["phone_id"]
@@ -587,6 +591,20 @@ def test_instagrapi_client_uploads_videos_as_threads_media(monkeypatch, tmp_path
     assert (body, upload_headers["X-Entity-Type"], (width, height, duration)) == (b"video-bytes", "video/mp4", (544, 428, 3.52))
 
 
+@pytest.mark.parametrize("username", ["threads_user", "other_user"])
+def test_instagrapi_client_signs_with_the_usdid_key_derived_from_the_username(username):
+    settings = usdid_settings_for_username(username)
+    client = ThreadsInstagrapiClient()
+
+    client.set_usdid_settings(settings)
+    header = client.usdid_header()
+
+    assert settings == usdid_settings_for_username(username.upper())
+    assert client._usdid_key_id() == settings["kid"]
+    assert header.startswith(f"{settings['usdid']}.") and len(header.split(".")) == 3
+    assert settings["private_key"] != usdid_settings_for_username(f"{username}_2")["private_key"]
+
+
 def test_instagrapi_client_raises_when_threads_refuses_the_video_upload(monkeypatch, tmp_path):
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"video-bytes")
@@ -626,7 +644,7 @@ class UsdidThenSuccessInstagrapi(FakeInstagrapi):
 
 
 @pytest.mark.asyncio
-async def test_login_retries_once_with_a_fresh_identity_when_usdid_is_rejected():
+async def test_login_retries_once_with_a_new_usdid_key_on_the_same_device_when_usdid_is_rejected():
     fake = UsdidThenSuccessInstagrapi()
     client = make_client(fake)
 
@@ -635,7 +653,8 @@ async def test_login_retries_once_with_a_fresh_identity_when_usdid_is_rejected()
     assert settings["authorization_data"] == {"sessionid": "s"}
     assert fake.login_attempts == 2
     assert fake.usdid_regenerated == 1
-    assert fake.android_device_id.endswith("reset")
+    assert fake.devices_used == [device_for_username("threads_user")["model"]] * 2
+    assert fake.android_device_id == uuids_for_username("threads_user")["android_device_id"]
 
 
 @pytest.mark.asyncio

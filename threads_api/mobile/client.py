@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import binascii
 import hashlib
 import json
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 import requests
+from Cryptodome.PublicKey import ECC
 from curl_cffi.requests import exceptions as curl_exceptions
 from instagrapi import Client, config as instagrapi_config
 from instagrapi.exceptions import (
@@ -86,6 +88,7 @@ CAA_FALLBACK_MARKER = "CAA_LOGIN_FALLBACK:"
 CAA_FALLBACK_PATTERN = re.compile(r"CAA_LOGIN_FALLBACK:([A-Za-z0-9_]+)")
 USDID_REGISTRATION_PATH = "usdid_registration"
 DEVICE_IDENTITY_VERSION = 1
+P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 TWO_FACTOR_NO_LOGIN_PAYLOAD = "did not include an embedded login payload"
 NETWORK_ERRORS = (ClientConnectionError, ClientRequestTimeout, ClientIncompleteReadError)
 TRANSPORT_NETWORK_ERRORS = (
@@ -356,8 +359,18 @@ def uuids_for_username(username: str) -> dict:
     }
 
 
-def random_device() -> dict:
-    return dict(random.choice(ANDROID_DEVICES))
+def usdid_settings_for_username(username: str) -> dict:
+    def seeded(name: str) -> bytes:
+        return hashlib.sha256(f"{username.lower()}:v{DEVICE_IDENTITY_VERSION}:{name}".encode()).digest()
+
+    key = ECC.construct(curve="P-256", d=int.from_bytes(seeded("usdid_key"), "big") % (P256_ORDER - 1) + 1)
+    public_key = base64.b64encode(key.public_key().export_key(format="DER"))
+    return {
+        "usdid": str(uuid.UUID(bytes=seeded("usdid")[:16], version=4)),
+        "kid": base64.urlsafe_b64encode(hashlib.sha256(public_key).digest()).decode().rstrip("="),
+        "private_key": key.export_key(format="PEM"),
+        "registered": False,
+    }
 
 
 def barcelona_user_agent(device_settings: dict, app: dict = THREADS_APP, locale: str = THREADS_LOCALE) -> str:
@@ -399,12 +412,8 @@ class ThreadsMobileClient:
         self.client.user_agent = barcelona_user_agent(self.client.device_settings, self.app)
 
     def refresh_device_identity(self) -> None:
-        self.client.set_device(random_device(), reset=True)
         if hasattr(self.client, "usdid_generate"):
             self.client.usdid_generate(force=True)
-        self.client.app_id = THREADS_APP_ID
-        self.client.set_app(dict(self.app))
-        self.client.user_agent = barcelona_user_agent(self.client.device_settings, self.app)
 
     async def login(
         self,
@@ -419,6 +428,7 @@ class ThreadsMobileClient:
         self.apply_identity(proxy, device or (device_for_username(username) if fresh_device else None))
         if fresh_device:
             self.client.set_uuids(uuids_for_username(username))
+            self.client.set_usdid_settings(usdid_settings_for_username(username))
         try:
             code = self.client.totp_generate_code(two_factor_key.replace(" ", "")) if two_factor_key else ""
         except (ValueError, binascii.Error) as error:
@@ -450,7 +460,7 @@ class ThreadsMobileClient:
                 ) from error
             if is_usdid_registration_failure(error):
                 if retry_device_registration:
-                    logger.info("threads_mobile usdid rejected, retrying once with a fresh device identity")
+                    logger.info("threads_mobile usdid rejected, retrying once with a new usdid key on the same device")
                     self.session_loaded = False
                     self.refresh_device_identity()
                     return await self.login(username, password, two_factor_key, proxy, device=self.client.device_settings)
