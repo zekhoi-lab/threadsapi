@@ -7,7 +7,9 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Union
 
 import requests
@@ -56,6 +58,8 @@ THREADS_LOCALE = "id_ID"
 THREADS_COUNTRY = "ID"
 THREADS_COUNTRY_CODE = 62
 THREADS_TIMEZONE_OFFSET_SECONDS = 7 * 3600
+MAXIMUM_POST_IMAGES = 20
+POST_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
 TIMELINE_DATA = {"pagination_source": "text_post_feed_threads", "reason": "cold_start_fetch"}
 NOTIFICATIONS_PARAMS = {"feed_type": "all", "mark_as_seen": "false", "timezone_offset": str(THREADS_TIMEZONE_OFFSET_SECONDS)}
 VIEW_PAUSE_SECONDS = (4.0, 9.0)
@@ -150,6 +154,18 @@ def target_post(result: dict, media_id: str) -> dict:
         if str(post.get("pk") or "") == media_id or str(post.get("id") or "").startswith(f"{media_id}_"):
             return post
     raise ThreadsMobileActionFailed("post state response does not contain the target post")
+
+
+def post_images(image_paths: Sequence[str]) -> list:
+    images = [Path(image_path) for image_path in image_paths]
+    if len(images) > MAXIMUM_POST_IMAGES:
+        raise ThreadsMobileActionFailed(f"a post takes at most {MAXIMUM_POST_IMAGES} images")
+    for image in images:
+        if image.suffix.lower() not in POST_IMAGE_SUFFIXES:
+            raise ThreadsMobileActionFailed(f"unsupported image type {image.suffix or '(none)'}: use JPEG, PNG or WebP")
+        if not image.is_file():
+            raise ThreadsMobileActionFailed("image file not found")
+    return images
 
 
 @dataclass(frozen=True)
@@ -417,11 +433,19 @@ class ThreadsMobileClient:
     async def quote(self, post_url: str, text: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
         return await self._publish_text_post("quote", post_url, text, {"reply_control": 0, "quoted_post_id": self._media_id(post_url)}, on_step)
 
-    async def post(self, text: str, on_step: Optional[Callable[[str], None]] = None) -> ThreadsMobileResult:
+    async def post(
+        self, text: str, on_step: Optional[Callable[[str], None]] = None, image_paths: Sequence[str] = ()
+    ) -> ThreadsMobileResult:
         on_step = on_step or ignore_step
+        images = post_images(image_paths)
         on_step("compose_post")
         await self._pause(REPLY_THINK_PAUSE_SECONDS)
-        return await self._send_text_post("post", text, {"reply_control": 0}, on_step)
+        upload_ids = []
+        for image in images:
+            on_step("upload_media")
+            upload_id, _, _ = await self._call(self.client.photo_rupload, image, to_album=len(images) > 1)
+            upload_ids.append(str(upload_id))
+        return await self._send_text_post("post", text, {"reply_control": 0}, on_step, upload_ids)
 
     async def _publish_text_post(
         self, action: str, post_url: str, text: str, text_post_app_info: dict, on_step: Optional[Callable[[str], None]]
@@ -433,7 +457,7 @@ class ThreadsMobileClient:
         return await self._send_text_post(action, text, text_post_app_info, on_step)
 
     async def _send_text_post(
-        self, action: str, text: str, text_post_app_info: dict, on_step: Callable[[str], None]
+        self, action: str, text: str, text_post_app_info: dict, on_step: Callable[[str], None], upload_ids: Sequence[str] = ()
     ) -> ThreadsMobileResult:
         on_step(f"type_{action}")
         await self.sleep(min(len(text) * random.uniform(*TYPING_SECONDS_PER_CHARACTER), TYPING_PAUSE_LIMIT_SECONDS))
@@ -449,7 +473,22 @@ class ThreadsMobileClient:
             "device": json.dumps({key: self.client.device_settings.get(key) for key in ("manufacturer", "model", "android_version", "android_release")}),
             "publish_mode": "text_post",
         }
-        result = await self._request("media/configure_text_only_post/", data)
+        endpoint = "media/configure_text_only_post/"
+        if len(upload_ids) == 1:
+            endpoint = "media/configure_text_post_app_feed/"
+            data.pop("publish_mode")
+            data.update({"upload_id": upload_ids[0], "scene_capture_type": ""})
+        elif upload_ids:
+            endpoint = "media/configure_text_post_app_sidecar/"
+            data.pop("publish_mode")
+            data.update({
+                "client_sidecar_id": str(int(time.time() * 1000)),
+                "children_metadata": [
+                    {"upload_id": upload_id, "source_type": "4", "timezone_offset": str(self.client.timezone_offset), "scene_capture_type": ""}
+                    for upload_id in upload_ids
+                ],
+            })
+        result = await self._request(endpoint, data)
         on_step(f"verify_{action}")
         media = result.get("media") or {}
         code = media.get("code")
@@ -520,13 +559,16 @@ class ThreadsMobileClient:
         return {"_uid": str(self.client.user_id), "_uuid": self.client.uuid}
 
     async def _request(self, endpoint: str, data: Optional[dict] = None, params: Optional[dict] = None) -> dict:
+        if params is not None:
+            return await self._call(self.client.private_request, endpoint, params=params)
+        if data is None:
+            return await self._call(self.client.private_request, endpoint)
+        return await self._call(self.client.private_request, endpoint, data)
+
+    async def _call(self, function: Callable, *args, **kwargs):
         try:
             async with self.lock:
-                if params is not None:
-                    return await asyncio.to_thread(self.client.private_request, endpoint, params=params)
-                if data is None:
-                    return await asyncio.to_thread(self.client.private_request, endpoint)
-                return await asyncio.to_thread(self.client.private_request, endpoint, data)
+                return await asyncio.to_thread(function, *args, **kwargs)
         except SESSION_ERRORS as error:
             raise ThreadsMobileSessionRejected("Threads rejected the saved session") from error
         except ACCOUNT_BLOCK_ERRORS as error:

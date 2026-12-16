@@ -15,6 +15,7 @@ from instagrapi.exceptions import (
     ClientNeedsUpgradeError,
     FeedbackRequired,
     LoginRequired,
+    PhotoNotUpload,
     PleaseWaitFewMinutes,
     TwoFactorRequired,
     UnknownError,
@@ -58,6 +59,8 @@ class FakeInstagrapi:
         self.login_error = login_error
         self.requests = []
         self.request_params = []
+        self.uploads = []
+        self.upload_responses = []
         self.device_settings = dict(DEVICE)
         self.user_agent = "Instagram 449.0.0.52.84 Android"
         self.app_id = "567067343352427"
@@ -111,6 +114,13 @@ class FakeInstagrapi:
         self.settings = settings
         self.device_settings.update(settings.get("device_settings", {}))
         self.user_agent = "Instagram 458.0.0.0.109 Android"
+
+    def photo_rupload(self, path, upload_id="", to_album=False):
+        self.uploads.append((path.name, to_album))
+        response = self.upload_responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response, 1080, 1350
 
     def private_request(self, endpoint, data=None, params=None):
         self.requests.append((endpoint, data))
@@ -719,3 +729,81 @@ async def test_login_transport_timeout_is_a_network_failure():
         await make_client(fake).login("threads_user", "password", "", "")
 
     assert raised.value.reason == "network"
+
+
+POSTED = {"status": "ok", "media": {"code": "DgSBDnqkgbV", "user": {"username": "threads_user"}}}
+
+
+def image_files(tmp_path, *names):
+    paths = []
+    for name in names:
+        path = tmp_path / name
+        path.write_bytes(b"image")
+        paths.append(str(path))
+    return paths
+
+
+@pytest.mark.asyncio
+async def test_post_with_one_image_uploads_it_and_configures_a_feed_post(tmp_path):
+    fake = FakeInstagrapi([POSTED])
+    fake.upload_responses = ["1765000000001"]
+    steps = []
+
+    result = await make_client(fake).post("Pagi!", steps.append, image_files(tmp_path, "photo.jpg"))
+
+    endpoint, data = fake.requests[0]
+    assert result.output == "https://www.threads.com/@threads_user/post/DgSBDnqkgbV"
+    assert fake.uploads == [("photo.jpg", False)]
+    assert endpoint == "media/configure_text_post_app_feed/"
+    assert (data["upload_id"], data["caption"], data["scene_capture_type"]) == ("1765000000001", "Pagi!", "")
+    assert "publish_mode" not in data
+    assert "upload_media" in steps
+
+
+@pytest.mark.asyncio
+async def test_post_with_several_images_configures_a_carousel_in_order(tmp_path):
+    fake = FakeInstagrapi([POSTED])
+    fake.upload_responses = ["1765000000001", "1765000000002"]
+
+    await make_client(fake).post("Pagi!", image_paths=image_files(tmp_path, "first.png", "second.webp"))
+
+    endpoint, data = fake.requests[0]
+    assert fake.uploads == [("first.png", True), ("second.webp", True)]
+    assert endpoint == "media/configure_text_post_app_sidecar/"
+    assert [child["upload_id"] for child in data["children_metadata"]] == ["1765000000001", "1765000000002"]
+    assert data["client_sidecar_id"] and "publish_mode" not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "names",
+    [("animation.gif",), ("no_extension",), tuple(f"photo{index}.jpg" for index in range(21))],
+)
+async def test_post_rejects_invalid_images_before_any_request(tmp_path, names):
+    fake = FakeInstagrapi([POSTED])
+
+    with pytest.raises(ThreadsMobileActionFailed):
+        await make_client(fake).post("Pagi!", image_paths=image_files(tmp_path, *names))
+
+    assert fake.uploads == [] and fake.requests == []
+
+
+@pytest.mark.asyncio
+async def test_post_rejects_a_missing_image_file(tmp_path):
+    fake = FakeInstagrapi([POSTED])
+
+    with pytest.raises(ThreadsMobileActionFailed):
+        await make_client(fake).post("Pagi!", image_paths=[str(tmp_path / "missing.jpg")])
+
+    assert fake.uploads == [] and fake.requests == []
+
+
+@pytest.mark.asyncio
+async def test_post_does_not_configure_when_an_upload_fails(tmp_path):
+    fake = FakeInstagrapi([POSTED])
+    fake.upload_responses = [PhotoNotUpload("upload failed")]
+
+    with pytest.raises(ThreadsMobileActionFailed):
+        await make_client(fake).post("Pagi!", image_paths=image_files(tmp_path, "photo.jpg"))
+
+    assert fake.requests == []
