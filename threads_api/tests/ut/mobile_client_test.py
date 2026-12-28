@@ -1,5 +1,7 @@
 import binascii
 import json
+import socket
+import time
 
 import pytest
 import requests
@@ -34,7 +36,13 @@ from threads_api.mobile import (
     ThreadsMobileSessionRejected,
     device_for_username,
 )
-from threads_api.mobile.client import usdid_settings_for_username, uuids_for_username
+from threads_api.mobile.client import (
+    NETWORK_ERRORS,
+    REQUEST_TIMEOUT_SECONDS,
+    TRANSPORT_NETWORK_ERRORS,
+    usdid_settings_for_username,
+    uuids_for_username,
+)
 
 POST_URL = "https://www.threads.com/@author/post/B1LbfVPlwIA"
 MEDIA_ID = "2110901750722920960"
@@ -549,6 +557,41 @@ def test_instagrapi_client_allows_a_direct_send_after_a_finished_request(monkeyp
 
     assert sent == ["bloks/apps/com.bloks.www.caa.login.process_client_data_and_redirect/", "launcher/sync/"]
 
+
+
+def test_instagrapi_client_times_out_private_api_requests_but_not_direct_uploads(monkeypatch):
+    timeouts = []
+
+    def fake_request(self, method, url, **kwargs):
+        timeouts.append((url, kwargs.get("timeout")))
+        return FakeUploadResponse(200)
+
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+    monkeypatch.setattr(Client, "private_request", lambda self, endpoint, data=None, **kwargs: self.private.post(endpoint, data=data))
+    client = ThreadsInstagrapiClient()
+
+    client.private_request("feed/text_post_app_timeline/", data={})
+    client.private.post("rupload_igphoto/1")
+
+    assert timeouts == [("feed/text_post_app_timeline/", REQUEST_TIMEOUT_SECONDS), ("rupload_igphoto/1", None)]
+
+
+def test_instagrapi_client_stops_a_stalled_private_request(monkeypatch):
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    monkeypatch.setattr(mobile_client_module, "REQUEST_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(Client, "private_request", lambda self, endpoint, **kwargs: self.private.get(endpoint))
+    client = ThreadsInstagrapiClient()
+    started = time.monotonic()
+
+    try:
+        with pytest.raises(NETWORK_ERRORS + TRANSPORT_NETWORK_ERRORS):
+            client.private_request(f"http://127.0.0.1:{listener.getsockname()[1]}/stall")
+    finally:
+        listener.close()
+
+    assert time.monotonic() - started < 5
 
 
 class FakeUploadResponse:

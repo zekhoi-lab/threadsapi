@@ -52,7 +52,7 @@ from threads_api.mobile.errors import (
     ThreadsMobileLoginFailed,
     ThreadsMobileSessionRejected,
 )
-from threads_api.web.client import THREADS_WEB_BASE_URL, media_id_from_post_url
+from threads_api.web.client import REQUEST_TIMEOUT_SECONDS, THREADS_WEB_BASE_URL, media_id_from_post_url
 from threads_api.web.errors import ThreadsWebActionFailed
 
 logger = logging.getLogger("threads_api.mobile")
@@ -223,6 +223,13 @@ class ThreadsInstagrapiClient(Client):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.disable_automatic_retries()
+        self.send_session_request = self.private.request
+        self.private.request = self.private_session_request
+
+    def private_session_request(self, method, url, **kwargs):
+        if kwargs.get("timeout") is None and getattr(self, "inside_private_request", False):
+            kwargs["timeout"] = REQUEST_TIMEOUT_SECONDS
+        return self.send_session_request(method, url, **kwargs)
 
     def set_settings(self, settings, *args, **kwargs):
         result = super().set_settings(settings, *args, **kwargs)
