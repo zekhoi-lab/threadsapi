@@ -311,6 +311,8 @@ class ThreadsInstagrapiClient(Client):
     def login_flow(self) -> bool:
         try:
             self.private_request("feed/text_post_app_timeline/", data=dict(TIMELINE_DATA))
+        except ACCOUNT_BLOCK_ERRORS:
+            raise
         except (ClientError, *TRANSPORT_NETWORK_ERRORS) as error:
             logger.info("threads_mobile cold start failed: %s", type(error).__name__)
         return True

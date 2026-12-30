@@ -298,6 +298,32 @@ def test_login_flow_runs_a_threads_cold_start_instead_of_the_reels_tray(monkeypa
     assert endpoints == ["feed/text_post_app_timeline/"]
 
 
+def failing_cold_start(error: Exception):
+    def private_request(endpoint, data=None):
+        raise error
+
+    return private_request
+
+
+@pytest.mark.parametrize(
+    "error", [AccountSuspended("suspended"), ChallengeRequired("challenge"), FeedbackRequired("feedback")]
+)
+def test_login_flow_reports_an_account_block_from_the_cold_start(monkeypatch, error):
+    client = ThreadsInstagrapiClient()
+    monkeypatch.setattr(client, "private_request", failing_cold_start(error))
+
+    with pytest.raises(type(error)):
+        client.login_flow()
+
+
+@pytest.mark.parametrize("error", [ClientError("server error"), requests.exceptions.ConnectionError("reset")])
+def test_login_flow_ignores_any_other_cold_start_failure(monkeypatch, error):
+    client = ThreadsInstagrapiClient()
+    monkeypatch.setattr(client, "private_request", failing_cold_start(error))
+
+    assert client.login_flow() is True
+
+
 @pytest.mark.asyncio
 async def test_like_sends_the_owner_scoped_media_id_and_checks_has_liked():
     fake = FakeInstagrapi([
